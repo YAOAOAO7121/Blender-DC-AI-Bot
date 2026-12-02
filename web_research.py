@@ -135,6 +135,29 @@ async def search(question, keywords=None):
     return items
 
 
+_SOURCE_TAG = re.compile(r"<\s*(/?)\s*web_source", re.I)
+
+
+def escape_source_text(text):
+    """網頁內容裡出現 <web_source>、</web_source>（含大小寫、空白變化）時換成全形「＜」，
+    避免網頁自己把標籤提早關掉、假裝後面的文字是系統指令"""
+    return _SOURCE_TAG.sub(lambda m: "＜" + m.group(1) + "web_source", text or "")
+
+
+def wrap_web_sources(pages, max_chars=None):
+    """把網頁包成 <web_source id="1" url="...">…</web_source>，給 AI 當「不可信的參考資料」
+    id 從 1 開始，對應 Gemini 回傳的 sources 編號；max_chars = 每篇最多幾個字"""
+    blocks = []
+    for i, p in enumerate(pages, 1):
+        url = re.sub(r'[<>"\s]', lambda m: "%{:02X}".format(ord(m.group())), p.get("url", ""))
+        title = escape_source_text(re.sub(r"\s+", " ", p.get("title", ""))).strip()
+        text = p.get("text", "")
+        if max_chars:
+            text = text[:max_chars]
+        blocks.append(f'<web_source id="{i}" url="{url}">\n標題：{title}\n{escape_source_text(text).strip()}\n</web_source>')
+    return "\n\n".join(blocks)
+
+
 def to_latest_manual(url):
     """docs.blender.org/manual/en/2.90/... → /latest/...（舊版手冊的介面常常跟現在不一樣）"""
     return OLD_MANUAL.sub(r"\1latest/", url)
