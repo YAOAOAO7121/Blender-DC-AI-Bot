@@ -1,10 +1,12 @@
 """
-討論串對話整理（純函式，不連 Discord、不讀設定）
+訊息與討論串的整理（純函式，不連 Discord、不讀設定）
 
-bot.py 從 Discord 抓訊息，交給這裡整理成給 AI 的對話紀錄。
-抽出來是為了能用假訊息測試（tests/test_history.py），不用開機器人。
+bot.py 從 Discord 抓訊息，交給這裡整理成給 AI 的對話紀錄、分類附件。
+抽出來是為了能用假訊息測試（tests/test_history.py、tests/test_inputs.py），不用開機器人。
 """
+import os
 import re
+import time
 
 # 機器人自己的狀態訊息（不是回答），不放進對話紀錄
 BOT_STATUS_PREFIXES = ("🔎", "🩺 收到", "收到QQ")
@@ -67,6 +69,75 @@ def mute_change(added, by_staff, by_asker, current):
     if by_staff or (by_asker and current.get("reason") == "reaction"):
         return "unmute"
     return None
+
+
+VIDEO_EXT = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".flv", ".gif")
+
+
+def sort_attachments(attachments, vision=True, blend_check=True, max_images=3, max_image_bytes=8 * 1024 * 1024):
+    """把附件分成「看得了的截圖」「要健檢的 .blend」和「處理不了、要跟學生說一聲的」
+    attachments：要有 .filename、.content_type、.size
+    回傳 (images, blends, notices)；notices 是 [(種類, 細節), ...]，種類：
+      video       影片（含 GIF 動圖：Gemini 看圖只看第一格，不如請學生截圖）
+      too_big     截圖超過大小上限，細節 = 張數
+      too_many    截圖超過張數上限，細節 = 沒看的張數
+      vision_off  看截圖的功能關著，細節 = 張數
+      blend_off   作業健檢關著，細節 = 檔名
+      other       其他檔案，細節 = 檔名清單"""
+    images, blends, notices = [], [], []
+    too_big, extra_images, vision_off, others, videos = 0, 0, 0, [], 0
+    for a in attachments:
+        name = a.filename or ""
+        ext = os.path.splitext(name.lower())[1]
+        ctype = (a.content_type or "").split(";")[0].strip().lower()
+        if ext == ".blend":
+            if blend_check:
+                blends.append(a)
+            else:
+                notices.append(("blend_off", name))
+        elif ctype.startswith("video/") or ext in VIDEO_EXT or ctype == "image/gif":
+            videos += 1
+        elif ctype.startswith("image/"):
+            if not vision:
+                vision_off += 1
+            elif a.size > max_image_bytes:
+                too_big += 1
+            elif len(images) >= max_images:
+                extra_images += 1
+            else:
+                images.append(a)
+        else:
+            others.append(name)
+    if videos:
+        notices.append(("video", videos))
+    if too_big:
+        notices.append(("too_big", too_big))
+    if extra_images:
+        notices.append(("too_many", extra_images))
+    if vision_off:
+        notices.append(("vision_off", vision_off))
+    if others:
+        notices.append(("other", others))
+    return images, blends, notices
+
+
+class OncePer:
+    """同一個對象在 seconds 秒內只做一次（例如私訊提醒「請到提問頻道問」）"""
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.seconds = seconds
+        self.clock = clock
+        self.last = {}
+
+    def ready(self, key):
+        """可以做就回傳 True 並記下時間；冷卻中回傳 False"""
+        now = self.clock()
+        if key in self.last and now - self.last[key] < self.seconds:
+            return False
+        self.last[key] = now
+        if len(self.last) > 5000:   # 不要無限長大：清掉已經過期的
+            self.last = {k: t for k, t in self.last.items() if now - t < self.seconds}
+        return True
 
 
 def recent_messages(fetched_newest_first, current):

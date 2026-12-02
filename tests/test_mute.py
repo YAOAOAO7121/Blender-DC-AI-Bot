@@ -97,12 +97,13 @@ def test_on_message():
         async def create_thread(**_):
             raise Answered
         return SimpleNamespace(
-            author=who, channel=channel, content=content, attachments=[], reference=None,
-            raw_mentions=[BOT] if mention_bot else [], create_thread=create_thread)
+            author=who, channel=channel, content=content, attachments=[], stickers=[], reference=None,
+            guild=SimpleNamespace(id=1), raw_mentions=[BOT] if mention_bot else [], create_thread=create_thread)
 
     def answers(msg):
+        # 呼叫內層 handle_message：外層 on_message 會把例外接住（包括這裡用來判斷「走到回答」的 Answered）
         try:
-            asyncio.run(bot.on_message(msg))
+            asyncio.run(bot.handle_message(msg, {"reply_to": None, "answered": False}))
         except Answered:
             return True
         return False

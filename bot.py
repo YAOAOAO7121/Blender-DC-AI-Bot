@@ -28,6 +28,7 @@ import datetime
 import json
 import os
 import re
+import traceback
 
 import discord
 from dotenv import load_dotenv
@@ -741,10 +742,6 @@ async def on_raw_reaction_remove(payload):
 
 # ───────────── 作業健檢 ─────────────
 
-def blend_attachments(message):
-    return [a for a in message.attachments if a.filename.lower().endswith(".blend")]
-
-
 async def run_homework_check(message, thread, att):
     if not BLEND_CHECK:
         return
@@ -785,11 +782,6 @@ async def run_homework_check(message, thread, att):
 
 
 # ───────────── 截圖 ─────────────
-
-def image_attachments(message):
-    return [a for a in message.attachments
-            if (a.content_type or "").startswith("image/") and a.size <= MAX_IMAGE_BYTES][:MAX_IMAGES]
-
 
 def load_image_notes():
     try:
@@ -983,9 +975,63 @@ async def try_answer(question):
 admin.register(tree, reviewer_ids=REVIEWER_IDS, try_answer=try_answer, split_for_chat=split_for_chat)
 
 
+# ───────────── 收不了的輸入 ─────────────
+
+def notice_text(kind, detail):
+    """sort_attachments 回報的「處理不了的附件」→ 跟學生說的話"""
+    if kind == "video":
+        return "影片我看不了QQ 可以截一張最關鍵的畫面再傳嗎"
+    if kind == "too_big":
+        return (f"有 {detail} 張圖超過 {MAX_IMAGE_BYTES // 1024 // 1024}MB，太大了我看不了QQ "
+                "用截圖（PNG／JPG）再傳一次試試")
+    if kind == "too_many":
+        return f"截圖一次最多看 {MAX_IMAGES} 張，後面 {detail} 張我先跳過囉（最關鍵的放前面）"
+    if kind == "vision_off":
+        return "現在看截圖的功能沒開，可以用文字描述一下你做到哪一步、畫面哪裡怪怪的嗎"
+    if kind == "blend_off":
+        return f"作業健檢現在沒開，{detail} 我先不檢查唷"
+    if kind == "other":
+        names = "、".join(detail[:3]) + ("…" if len(detail) > 3 else "")
+        return f"{names} 這種檔案我看不了QQ 我只收截圖（圖片）和 .blend 檔唷"
+    return ""
+
+
+dm_reminded = conversation.OncePer(3600)   # 同一人私訊，1 小時內只提醒一次
+
+
+async def remind_dm(message):
+    """私訊機器人 → 請他到提問頻道問（同一人 1 小時只提醒一次）"""
+    if not dm_reminded.ready(message.author.id):
+        return
+    await message.channel.send(f"我只在 <#{ASK_CHANNEL_ID}> 回答問題唷～請到那裡發問，其他同學也看得到解答")
+
+
 @bot.event
 async def on_message(message):
+    """外層：任何地方出錯都記下來，而且盡量讓學生看到「出錯了」，不要完全沒反應"""
     if message.author.bot:
+        return
+    state = {"reply_to": None, "answered": False}   # handle_message 會更新：錯誤訊息送哪裡、回答送出了沒
+    try:
+        await handle_message(message, state)
+    except Exception as e:
+        print(f"[錯誤] 處理訊息失敗（{getattr(message.channel, 'name', '私訊')}）：{e!r}")
+        traceback.print_exc()
+        target = state["reply_to"]
+        if target is None or state["answered"]:   # 不是要回答的訊息，或回答已經送出（之後的記錄、按鈕出錯）
+            return
+        try:
+            if target is message.channel:   # 還沒開串（或就在串裡）→ 回覆原訊息，看得出是哪一題
+                await message.reply(ERROR_MSG, mention_author=False)
+            else:
+                await target.send(ERROR_MSG)
+        except Exception as e2:
+            print(f"[錯誤] 連錯誤訊息都送不出去：{e2!r}")
+
+
+async def handle_message(message, state):
+    if message.guild is None:   # 私訊
+        await remind_dm(message)
         return
     # 審核頻道：老師回覆待審核的筆記
     if REVIEW_CHANNEL_ID and message.channel.id == REVIEW_CHANNEL_ID:
@@ -1010,18 +1056,29 @@ async def on_message(message):
         return
     if in_thread and not staff and muted.get(message.channel.id):
         return   # 老師接手或有人按了 🔇
+    state["reply_to"] = message.channel   # 從這裡開始是要回答的訊息：出錯時至少回一句 ERROR_MSG
+
+    shots, blends, notices = conversation.sort_attachments(
+        message.attachments, vision=VISION, blend_check=BLEND_CHECK,
+        max_images=MAX_IMAGES, max_image_bytes=MAX_IMAGE_BYTES)
+    notice = "\n".join(filter(None, (notice_text(k, d) for k, d in notices)))
+    if not (message.content.strip() or shots or blends):
+        # 只有處理不了的東西（影片、太大的圖、其他檔案）→ 直接在原訊息下說明，不開討論串
+        if notice:
+            await message.reply(notice, mention_author=False)
+        elif message.stickers:   # 只傳貼圖：回個反應就好
+            await message.add_reaction("❤️")
+        return
 
     # 作業健檢：有 .blend 附檔就只做檢查
-    blends = blend_attachments(message) if BLEND_CHECK else []
     if blends:
         thread = await message.create_thread(name=f"作業健檢：{blends[0].filename}"[:50]) if in_ask \
             else message.channel
+        state["reply_to"] = thread
+        if notice:
+            await thread.send(notice)
         for att in blends[:2]:
             await run_homework_check(message, thread, att)
-        return
-
-    shots = image_attachments(message) if VISION else []
-    if not message.content and not shots:
         return
 
     # 情況一：在提問頻道發新問題 → 開討論串
@@ -1033,6 +1090,9 @@ async def on_message(message):
     else:
         thread = message.channel
         messages = await build_history(thread, message, bot.user)
+    state["reply_to"] = thread
+    if notice:   # 例如「影片我看不了」，文字和截圖還是照樣回答
+        await thread.send(notice)
 
     vision = None
     search_text = None
@@ -1125,6 +1185,7 @@ async def on_message(message):
     answer = clean_answer(answer)
     print(f"[提問] {message.content[:40]} → {log_src[:80]}｜分類：{category}")
     last_msg = await send_answer(thread, answer, extra)
+    state["answered"] = True   # 之後的記錄、👍/👎 出錯不用再跟學生說「當機」
     asked = message.content + (f"［附 {len(shots)} 張截圖］" if shots else "")
     try:
         log_question(str(message.author), asked, answer, thread.id, log_src, category)

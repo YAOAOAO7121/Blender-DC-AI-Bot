@@ -22,6 +22,7 @@
 python -X utf8 knowledge.py Blender 5.0 合成器怎麼啟用        # 看這題在 knowledge_local_ai 查到哪些段落、覆蓋率、分類（只查已核對層，不含舊筆記後備）
 python -X utf8 tests/test_history.py                         # 討論串對話整理（不用 .env、不花額度）
 python -X utf8 tests/test_mute.py                            # 老師接手與 🔇 靜音（入口判斷那段要 .env，不連 Discord）
+python -X utf8 tests/test_inputs.py                          # 影片／太大的圖／其他檔案／私訊的回覆，出錯時學生看得到 ERROR_MSG
 python -X utf8 tests/test_web_injection.py [--live]          # 網頁 prompt injection 防護；--live 才真的呼叫 Gemini／本地模型
 python tests/test_persona.py [--local] [問題]                 # 語氣與拆訊息效果
 python tests/test_vision.py tests/IMG_7920.png [問題]
@@ -36,7 +37,7 @@ python homework_check.py 作業.blend                           # 會在目前�
 
 **設定在 import 時讀取。** 各模組在模組層級直接 `os.getenv(...)`，所以 `bot.py` 必須先 `load_dotenv()` 再 import `llm` 等模組；新模組照同樣寫法。測試腳本先 `import bot`（只載入、不啟動，`bot.run` 在 `__main__` 裡）並 `chdir` 到專案根目錄。`ASK_CHANNEL_ID` 在 import 時就 `int()`，所以沒有 `.env` 連 import 都會失敗。`.env` 改了要重開；知識庫和 `persona/` 不用。
 
-**回答流程（`on_message`）：** 審核頻道的回覆 → 處理老師補充；只處理提問頻道和它的討論串；老師／管理員（`is_staff`：`REVIEWER_IDS` 或「管理伺服器」，和 `is_reviewer` 不同，`REVIEWER_IDS` 空白時不會把所有人當老師）沒有在內文 @機器人 → 不回答，在討論串裡發言則把該串記進 `muted_threads.json`（老師接手）；靜音的串不再回答學生（🔇 反應的規則在 `conversation.mute_change`）；`.blend` → 作業健檢；提問頻道的新訊息 → 開討論串；討論串追問 → `build_history` 讀前文。有截圖先用 Gemini 看圖，把描述當成問題文字。`find_kb` 查知識庫（短而模糊的追問會和第一題合併再查）→ 分數 ≥ `KB_MIN_SCORE` 且關鍵字覆蓋率 ≥ `KB_MIN_COVERAGE` → `llm.local_judge` 判斷「能／不能」→ 本地模型回答（失敗改 Gemini）。沒資料就 `answer_from_web`：本地模型產生英文關鍵字 → DuckDuckGo＋抓網頁 → Gemini 輸出 JSON（答案＋筆記）→ 筆記存檔／送審核頻道（沒審核頻道時預設 `AUTO_SAVE_WEB=0` 只存待審核）。網頁內容是不可信資料：**不要放進 system prompt**，用 `web_research.wrap_web_sources()` 包成 `<web_source>` 接在最後一則 user 訊息（`with_web_sources`），規則在 `WEB_SOURCE_GUARD`；本地備援 `local_from_pages` 同樣做法。送出前 `clean_answer` 套用 `persona/用詞替換.txt`、`split_for_chat` 把短答案拆成幾則、附來源小字與延伸教學、加 👍/👎、寫 `questions_log.csv`。備援鏈細節見 `docs/技術文件.md` 第 4.5 節。
+**回答流程（`on_message`）：** `on_message` 只是外層：接住所有例外、印出錯誤，`state["reply_to"]` 有值又還沒送出回答時送 `ERROR_MSG`；實際流程在 `handle_message`（測試要呼叫它，外層會吞掉例外）。私訊 → 提醒到提問頻道（`OncePer`，1 小時一次）；審核頻道的回覆 → 處理老師補充；只處理提問頻道和它的討論串；老師／管理員（`is_staff`：`REVIEWER_IDS` 或「管理伺服器」，和 `is_reviewer` 不同，`REVIEWER_IDS` 空白時不會把所有人當老師）沒有在內文 @機器人 → 不回答，在討論串裡發言則把該串記進 `muted_threads.json`（老師接手）；靜音的串不再回答學生（🔇 反應的規則在 `conversation.mute_change`）；附件用 `conversation.sort_attachments` 分成截圖／.blend／處理不了的（影片、太大、其他檔案 → `notice_text` 回一句）；`.blend` → 作業健檢；提問頻道的新訊息 → 開討論串；討論串追問 → `build_history` 讀前文。有截圖先用 Gemini 看圖，把描述當成問題文字。`find_kb` 查知識庫（短而模糊的追問會和第一題合併再查）→ 分數 ≥ `KB_MIN_SCORE` 且關鍵字覆蓋率 ≥ `KB_MIN_COVERAGE` → `llm.local_judge` 判斷「能／不能」→ 本地模型回答（失敗改 Gemini）。沒資料就 `answer_from_web`：本地模型產生英文關鍵字 → DuckDuckGo＋抓網頁 → Gemini 輸出 JSON（答案＋筆記）→ 筆記存檔／送審核頻道（沒審核頻道時預設 `AUTO_SAVE_WEB=0` 只存待審核）。網頁內容是不可信資料：**不要放進 system prompt**，用 `web_research.wrap_web_sources()` 包成 `<web_source>` 接在最後一則 user 訊息（`with_web_sources`），規則在 `WEB_SOURCE_GUARD`；本地備援 `local_from_pages` 同樣做法。送出前 `clean_answer` 套用 `persona/用詞替換.txt`、`split_for_chat` 把短答案拆成幾則、附來源小字與延伸教學、加 👍/👎、寫 `questions_log.csv`。備援鏈細節見 `docs/技術文件.md` 第 4.5 節。
 
 **`bot.py` 退出碼 3 = 設定錯誤**（沒有 Token、Token 無效、沒開 Message Content Intent）。`start-bot.bat` 遇到其他結束會每 10 秒自動重啟，遇到 3 才停住；新增「重開也沒用」的啟動錯誤時要用 3。
 
@@ -65,7 +66,7 @@ python homework_check.py 作業.blend                           # 會在目前�
 - **語氣**：`persona/小樽_完整.md` 給 Gemini、`persona/小樽_精簡.md` 給本地小模型，第一行 `# 說明` 不送出，每題重讀。機器人只模仿語氣、**不自稱小樽或老師**；請學生問老師時說「問小樽」。本地模型額外的格式規則在 `bot.py` 的 `LOCAL_RULES`、`LOCAL_TONE`、`LOCAL_PARTIAL`。
 - **`admin.py`**：老師用的斜線指令 `/語氣`（查看／修改／上傳／還原）、`/用詞`、`/試答`。權限是 `REVIEWER_IDS` 或「管理伺服器」，回覆都是 ephemeral，指令同步到每個伺服器。改語氣前自動備份到 `persona/歷史/`；`persona/歷史/` 和 `persona/用詞替換.txt` 是每台電腦自己的設定（gitignored），用詞替換檔不存在時會自動建立預設規則。`try_answer()` 走同樣的查詢與回答流程，但不上網、不存檔、不記錄。
 - **作業健檢**：`homework_check.py` 用 `blender -b --factory-startup --disable-autoexec 檔案.blend --python blend_check/check_blend.py -- out.json out.png` 在暫存資料夾檢查，一次一個（`Semaphore(1)`）。`check_blend.py` 跑在 **Blender 內建的 Python** 裡（`bpy`、`bmesh`），不能 import 專案模組，而且必須只讀不寫。
-- **`conversation.py`**：純函式（不讀設定、不連 Discord），把討論串訊息整理成對話紀錄。`build_history` 用 `thread.history(limit=30)` 從最新往回抓（不給 `after` 時 discord.py 會從最舊的抓），觸發的訊息一定排最後、比它新的不放進這次。
+- **`conversation.py`**：純函式（不讀設定、不連 Discord）：對話紀錄整理、靜音規則、附件分類、`OncePer`（一段時間只做一次）。`build_history` 用 `thread.history(limit=30)` 從最新往回抓（不給 `after` 時 discord.py 會從最舊的抓），觸發的訊息一定排最後、比它新的不放進這次。
 - **`feedback.py`**：`JsonIndex` 把訊息 ID 對應到題目／筆記（`answer_index.json`、`review_index.json`），重開機器人後 👍/👎 和審核反應仍然有效。
 
 ### Windows 安裝與啟動

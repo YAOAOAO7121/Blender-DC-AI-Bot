@@ -103,6 +103,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_inputs.py    測影片、太大的圖、私訊等收不了的輸入，以及出錯時的回覆
 python tests/test_persona.py            測語氣（本地模型＋Gemini）
 python tests/test_persona.py --local    只測本地模型
 python tests/test_vision.py tests/IMG_7920.png      測看截圖
@@ -123,6 +124,8 @@ python homework_check.py 作業.blend      測作業健檢（會在目前資料�
 - 機器人啟動時，待審核資料夾裡還沒貼過的筆記會自動補貼
 - 沒填審核頻道時看 `AUTO_SAVE_WEB`：預設 `0` 只存在 `knowledge_待審核/`，要人工搬進知識庫；
   `1` 會不經審核直接入庫（不建議，啟動時主控台會印警告）
+
+**收不了的輸入**：學生只傳影片、超過 8MB 的圖、.fbx 之類的檔案，或私訊機器人時，機器人會回一句說明（私訊同一人 1 小時只提醒一次）；只傳貼圖會回一個 ❤️。處理到一半出錯時，學生會看到「腦袋暫時當機了」的訊息，不會完全沒反應。
 
 **老師接手與靜音**：
 - 老師（`REVIEWER_IDS` 裡的人，或有「管理伺服器」權限的人）在提問頻道發公告 → 機器人不開串、不回答
