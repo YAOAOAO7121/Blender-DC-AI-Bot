@@ -62,6 +62,7 @@ REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID") or 0)   # 老師審核頻
 REVIEWER_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("REVIEWER_IDS", ""))}  # 誰可以審核；空白 = 審核頻道裡的人都可以
 BLEND_CHECK = os.getenv("BLEND_CHECK", "1") == "1"      # 1 = 學生丟 .blend 就做作業健檢
 MUTE_EMOJI = os.getenv("MUTE_EMOJI", "🔇").strip() or "🔇"   # 老師或提問者對討論串按這個反應 → 不再自動回答
+MERGE_WAIT_SEC = float(os.getenv("MERGE_WAIT_SEC", "4"))   # 同一人在這幾秒內連發的訊息合併成一題；0 = 不等
 if REVIEW_CHANNEL_ID:
     AUTO_SAVE_WEB = False   # 有審核頻道 → 網路筆記一律先等老師審核
 THUMBS_UP, THUMBS_DOWN = "👍", "👎"
@@ -819,6 +820,9 @@ async def read_screenshot(message, attachments):
     if data.get("is_blender") is False:
         full += "\n（這張截圖看起來不是 Blender 的畫面）"
     save_image_note(message.id, full)
+    for other in getattr(message, "batch_ids", set()) - {message.id}:
+        # 同一批合併的其他訊息：內容已經在上面那則的描述裡，之後組前文時跳過（空字串 = 已合併）
+        save_image_note(other, "")
     return full, f"{text} {data.get('search', '')}".strip(), data
 
 
@@ -1011,22 +1015,34 @@ async def on_message(message):
     """外層：任何地方出錯都記下來，而且盡量讓學生看到「出錯了」，不要完全沒反應"""
     if message.author.bot:
         return
-    state = {"reply_to": None, "answered": False}   # handle_message 會更新：錯誤訊息送哪裡、回答送出了沒
+    state = new_state()
     try:
         await handle_message(message, state)
     except Exception as e:
-        print(f"[錯誤] 處理訊息失敗（{getattr(message.channel, 'name', '私訊')}）：{e!r}")
-        traceback.print_exc()
-        target = state["reply_to"]
-        if target is None or state["answered"]:   # 不是要回答的訊息，或回答已經送出（之後的記錄、按鈕出錯）
-            return
-        try:
-            if target is message.channel:   # 還沒開串（或就在串裡）→ 回覆原訊息，看得出是哪一題
-                await message.reply(ERROR_MSG, mention_author=False)
-            else:
-                await target.send(ERROR_MSG)
-        except Exception as e2:
-            print(f"[錯誤] 連錯誤訊息都送不出去：{e2!r}")
+        await report_error(message, state, e)
+
+
+def new_state():
+    return {"reply_to": None, "answered": False}   # 回答流程會更新：錯誤訊息送哪裡、回答送出了沒
+
+
+async def report_error(message, state, e):
+    print(f"[錯誤] 處理訊息失敗（{getattr(message.channel, 'name', '私訊')}）：{e!r}")
+    traceback.print_exc()
+    target = state["reply_to"]
+    if target is None or state["answered"]:   # 不是要回答的訊息，或回答已經送出（之後的記錄、按鈕出錯）
+        return
+    try:
+        if target is message.channel:   # 還沒開串（或就在串裡）→ 回覆原訊息，看得出是哪一題
+            await message.reply(ERROR_MSG, mention_author=False)
+        else:
+            await target.send(ERROR_MSG)
+    except Exception as e2:
+        print(f"[錯誤] 連錯誤訊息都送不出去：{e2!r}")
+
+
+merger = conversation.Debouncer(MERGE_WAIT_SEC)   # 同一人在同一個地方連發 → 合併成一題
+turns = conversation.TurnQueue()                  # 每個討論串一次只回答一題，回答中進來的先排隊
 
 
 async def handle_message(message, state):
@@ -1056,6 +1072,39 @@ async def handle_message(message, state):
         return
     if in_thread and not staff and muted.get(message.channel.id):
         return   # 老師接手或有人按了 🔇
+
+    # 同一人連發（「請問」→「我的模型變粉紅色」→ 截圖）：等 MERGE_WAIT_SEC 秒沒有新訊息才當成一題
+    batch = await merger.collect((message.channel.id, message.author.id), message)
+    if batch is None:
+        return   # 後面還有同一人的訊息，交給最後那則一起處理
+    # 討論串 ID：提問頻道的新問題會用第一則開串，ID 就是第一則的 ID
+    tid = batch[0].id if in_ask else message.channel.id
+    if not turns.offer(tid, batch):
+        print(f"[排隊] 討論串 {tid} 正在回答，{len(batch)} 則訊息等這次回答完再一起回")
+        return
+    try:
+        first = True
+        while batch:
+            if not first and muted.get(tid):
+                print(f"[排隊] 討論串 {tid} 回答期間被靜音，排隊的 {len(batch)} 則不回答")
+                break
+            # 提問頻道的第一批：用第一則開串；討論串裡（含排隊的）：以最後一則為準
+            merged = conversation.MergedMessage(batch, anchor="first" if in_ask and first else "last")
+            if len(merged) > 1:
+                print(f"[合併] {len(merged)} 則訊息當成一題：{merged.content[:40]!r}")
+            turn_state = state if first else new_state()
+            try:
+                await answer_message(merged, in_ask and first, turn_state)
+            except Exception as e:
+                await report_error(merged, turn_state, e)
+            first = False
+            batch = turns.take(tid)
+    finally:
+        turns.release(tid)
+
+
+async def answer_message(message, in_ask, state):
+    """回答一題（message 可能是合併好的 MergedMessage）"""
     state["reply_to"] = message.channel   # 從這裡開始是要回答的訊息：出錯時至少回一句 ERROR_MSG
 
     shots, blends, notices = conversation.sort_attachments(
@@ -1083,8 +1132,11 @@ async def handle_message(message, state):
 
     # 情況一：在提問頻道發新問題 → 開討論串
     if in_ask:
-        thread = await message.create_thread(name=message.content[:50] or "截圖提問")
+        thread = await message.create_thread(name=" ".join(message.content.split())[:50] or "截圖提問")
         messages = [{"role": "user", "content": message.content}]
+        if len(getattr(message, "batch_ids", ())) > 1:
+            # 合併的其他幾則留在提問頻道、不在討論串裡：把合併後的問題記在開串那則，之後追問才讀得到
+            save_image_note(message.id, message.content)
 
     # 情況二：在機器人開的討論串裡追問
     else:
@@ -1183,7 +1235,7 @@ async def handle_message(message, state):
         extra += f"\n-# 👀 看圖判斷：{vision.get('issue', '')[:150]}"
 
     answer = clean_answer(answer)
-    print(f"[提問] {message.content[:40]} → {log_src[:80]}｜分類：{category}")
+    print(f"[提問] {' '.join(message.content.split())[:40]} → {log_src[:80]}｜分類：{category}")
     last_msg = await send_answer(thread, answer, extra)
     state["answered"] = True   # 之後的記錄、👍/👎 出錯不用再跟學生說「當機」
     asked = message.content + (f"［附 {len(shots)} 張截圖］" if shots else "")

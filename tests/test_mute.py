@@ -50,10 +50,6 @@ def test_rules():
         check(name, got == want, f"預期 {want}，實際 {got}")
 
 
-class Answered(Exception):
-    """機器人走到「要回答」那一步了"""
-
-
 def test_on_message():
     print("── on_message 入口判斷 ──")
     if not os.path.exists(os.path.join(ROOT, ".env")):
@@ -73,10 +69,14 @@ def test_on_message():
     tmp = tempfile.mkdtemp()
     bot.muted = feedback.JsonIndex(os.path.join(tmp, "muted_threads.json"))
 
-    async def fake_history(*_):
-        raise Answered
+    bot.merger.wait = 0   # 不等合併，測試才不會每則等 4 秒
+    answered = []
 
-    bot.build_history = fake_history
+    async def fake_answer(message, in_ask, state):   # 走到「要回答」那一步就記下來，不真的回答
+        answered.append(message)
+
+    bot.answer_message = fake_answer
+    next_id = [5000]
 
     class FakeThread(discord.Thread):
         def __init__(self, id_, parent_id):
@@ -94,19 +94,15 @@ def test_on_message():
         return FakeMember(id=uid, bot=False, guild_permissions=perms)
 
     def message(channel, who, content, mention_bot=False):
-        async def create_thread(**_):
-            raise Answered
+        next_id[0] += 1
         return SimpleNamespace(
-            author=who, channel=channel, content=content, attachments=[], stickers=[], reference=None,
-            guild=SimpleNamespace(id=1), raw_mentions=[BOT] if mention_bot else [], create_thread=create_thread)
+            id=next_id[0], author=who, channel=channel, content=content, attachments=[], stickers=[],
+            reference=None, guild=SimpleNamespace(id=1), raw_mentions=[BOT] if mention_bot else [])
 
     def answers(msg):
-        # 呼叫內層 handle_message：外層 on_message 會把例外接住（包括這裡用來判斷「走到回答」的 Answered）
-        try:
-            asyncio.run(bot.handle_message(msg, {"reply_to": None, "answered": False}))
-        except Answered:
-            return True
-        return False
+        answered.clear()
+        asyncio.run(bot.handle_message(msg, bot.new_state()))
+        return bool(answered)
 
     teacher, admin_, student, other = author(TEACHER), author(ADMIN, manage=True), author(STUDENT), author(OTHER)
     ask = FakeChannel()

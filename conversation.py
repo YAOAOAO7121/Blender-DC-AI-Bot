@@ -2,8 +2,9 @@
 訊息與討論串的整理（純函式，不連 Discord、不讀設定）
 
 bot.py 從 Discord 抓訊息，交給這裡整理成給 AI 的對話紀錄、分類附件。
-抽出來是為了能用假訊息測試（tests/test_history.py、tests/test_inputs.py），不用開機器人。
+抽出來是為了能用假訊息測試（tests/test_history.py、test_mute.py、test_inputs.py、test_merge.py），不用開機器人。
 """
+import asyncio
 import os
 import re
 import time
@@ -27,6 +28,8 @@ def assemble_history(msgs, bot_user_id, notes, starter=None):
         has_note = str(msg.id) in notes
         if not msg.content and not has_note:
             continue
+        if has_note and not notes[str(msg.id)]:
+            continue   # 這則已經合併進同一批的另一則（內容記在那一則的描述裡），不要重複
         if is_bot and msg.content.startswith(BOT_STATUS_PREFIXES):
             continue
         role = "assistant" if is_bot else "user"
@@ -144,7 +147,94 @@ def recent_messages(fetched_newest_first, current):
     """把「從最新往回抓」的訊息轉成由舊到新，並確保 current 是最後一則
 
     - 比 current 新的訊息丟掉：它們會各自觸發一次回答，這次只回答 current
-    - current 沒被抓到（例如 Discord 還沒同步）就自己補上，依 id 去重"""
-    msgs = [m for m in reversed(list(fetched_newest_first)) if m.id < current.id]
+    - current 沒被抓到（例如 Discord 還沒同步）就自己補上，依 id 去重
+    - current 是合併好的一批（MergedMessage）時，同一批的訊息都不另外列，只留合併後的 current"""
+    batch_ids = getattr(current, "batch_ids", {current.id})
+    msgs = [m for m in reversed(list(fetched_newest_first)) if m.id < current.id and m.id not in batch_ids]
     msgs.append(current)
     return msgs
+
+
+# ───────────── 同一人連發的訊息合併成一題（P0-2）─────────────
+
+class MergedMessage:
+    """把同一批訊息（同一人連發、或回答期間排隊的）當成一則訊息用
+
+    content：各則文字依序用換行接起來；attachments、stickers：全部接起來
+    anchor="first"：id、回覆、開討論串都用第一則（提問頻道：用第一則開串，討論串 ID = 第一則的 ID）
+    anchor="last" ：都用最後一則（討論串裡的追問：比它新的訊息不算這次）
+    其他屬性（author、channel、guild、reply、create_thread…）都轉給 anchor 那則"""
+
+    def __init__(self, messages, anchor="first"):
+        self.parts = list(messages)
+        if not self.parts:
+            raise ValueError("MergedMessage 至少要有一則訊息")
+        self.base = self.parts[0] if anchor == "first" else self.parts[-1]
+        self.id = self.base.id
+        self.batch_ids = {m.id for m in self.parts}
+        self.content = "\n".join(m.content.strip() for m in self.parts if (m.content or "").strip())
+        self.attachments = [a for m in self.parts for a in getattr(m, "attachments", [])]
+        self.stickers = [s for m in self.parts for s in getattr(m, "stickers", [])]
+        self.raw_mentions = list(dict.fromkeys(i for m in self.parts for i in getattr(m, "raw_mentions", [])))
+
+    def __getattr__(self, name):   # 只有上面沒定義的屬性才會走到這裡
+        return getattr(self.base, name)
+
+    def __len__(self):
+        return len(self.parts)
+
+
+class Debouncer:
+    """同一個 key 在 wait 秒內陸續進來的東西收成一批；每來一個就重新計時
+
+    每個呼叫 collect 的人都會等 wait 秒：等完時如果沒有更新的進來，就拿到整批（list）；
+    有更新的進來 → 拿到 None（那一批交給最後進來的人處理）"""
+
+    def __init__(self, wait):
+        self.wait = wait
+        self.pending = {}   # key → [東西, ...]
+        self.latest = {}    # key → 最後進來的那次 collect 的記號
+
+    async def collect(self, key, item):
+        self.pending.setdefault(key, []).append(item)
+        token = object()
+        self.latest[key] = token
+        await asyncio.sleep(max(self.wait, 0))
+        if self.latest.get(key) is not token:
+            return None
+        del self.latest[key]
+        return self.pending.pop(key)
+
+
+class TurnQueue:
+    """同一個討論串一次只回答一題：回答中進來的訊息先排隊，回答完再一起拿出來
+
+        if not queue.offer(tid, batch): return      # 正在回答，已排隊
+        try:
+            while batch:
+                ...回答 batch...
+                batch = queue.take(tid)             # 排隊的（沒有就結束，並解除「回答中」）
+        finally:
+            queue.release(tid)                      # 中途出錯也要解除，免得這串卡死"""
+
+    def __init__(self):
+        self.busy = set()
+        self.waiting = {}
+
+    def offer(self, key, items):
+        """沒人在回答 → 標成回答中並回傳 True；正在回答 → 排隊並回傳 False"""
+        if key in self.busy:
+            self.waiting.setdefault(key, []).extend(items)
+            return False
+        self.busy.add(key)
+        return True
+
+    def take(self, key):
+        items = self.waiting.pop(key, [])
+        if not items:
+            self.busy.discard(key)
+        return items
+
+    def release(self, key):
+        self.busy.discard(key)
+        self.waiting.pop(key, None)

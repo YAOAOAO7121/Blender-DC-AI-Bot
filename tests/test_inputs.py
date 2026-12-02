@@ -90,6 +90,7 @@ def test_on_message():
     bot.bot._connection.user = SimpleNamespace(id=BOT, bot=True)
     bot.muted = feedback.JsonIndex(os.path.join(tempfile.mkdtemp(), "muted_threads.json"))
     bot.dm_reminded = OncePer(3600)
+    bot.merger.wait = 0   # 不等合併（合併另外在 test_merge.py 測）
     # 不碰知識庫、模型、紀錄檔
     bot.find_kb = lambda latest, combined: (None, [])
     bot.classify = lambda kb, q: "未分類"
