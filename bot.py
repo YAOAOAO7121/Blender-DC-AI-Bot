@@ -60,6 +60,7 @@ FEEDBACK = os.getenv("FEEDBACK", "1") == "1"            # 1 = 回答下方加 �
 REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID") or 0)   # 老師審核頻道；0 = 不用審核頻道
 REVIEWER_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("REVIEWER_IDS", ""))}  # 誰可以審核；空白 = 審核頻道裡的人都可以
 BLEND_CHECK = os.getenv("BLEND_CHECK", "1") == "1"      # 1 = 學生丟 .blend 就做作業健檢
+MUTE_EMOJI = os.getenv("MUTE_EMOJI", "🔇").strip() or "🔇"   # 老師或提問者對討論串按這個反應 → 不再自動回答
 if REVIEW_CHANNEL_ID:
     AUTO_SAVE_WEB = False   # 有審核頻道 → 網路筆記一律先等老師審核
 THUMBS_UP, THUMBS_DOWN = "👍", "👎"
@@ -626,6 +627,70 @@ async def handle_review_reply(message):
     await message.reply(f"{done}，確認沒問題再按原訊息的 {APPROVE}", mention_author=False)
 
 
+# ───────────── 老師接手與靜音 ─────────────
+
+muted = feedback.JsonIndex("muted_threads.json")   # 討論串ID → 為什麼靜音（老師接手／有人按 🔇）
+
+
+def is_staff(user):
+    """老師或管理員：REVIEWER_IDS 裡的人，或有「管理伺服器」權限的人
+    （和 is_reviewer 不同：REVIEWER_IDS 空白時不會把所有人都當成老師）"""
+    if user is None:
+        return False
+    if user.id in REVIEWER_IDS:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    return bool(perms and (perms.manage_guild or perms.administrator))
+
+
+def mute_thread(thread, reason, user):
+    muted.set(thread.id, {"reason": reason, "by": str(user), "by_id": user.id,
+                          "time": datetime.datetime.now().isoformat(timespec="seconds")})
+    print(f"[靜音] 「{thread.name}」不再自動回答（{'老師接手' if reason == 'teacher' else MUTE_EMOJI}：{user}）")
+
+
+async def ask_thread_of(payload):
+    """反應所在的提問討論串；按在提問頻道的開串訊息上也算（討論串 ID = 開串訊息 ID）。不是就回傳 None"""
+    channel_id = payload.message_id if payload.channel_id == ASK_CHANNEL_ID else payload.channel_id
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except discord.HTTPException:   # 提問頻道裡沒有開串的訊息
+            return None
+    if isinstance(channel, discord.Thread) and channel.parent_id == ASK_CHANNEL_ID:
+        return channel
+    return None
+
+
+async def thread_asker_id(thread):
+    """開串學生的 ID（開串訊息被刪掉就回傳 None）"""
+    try:
+        return (await thread.parent.fetch_message(thread.id)).author.id
+    except (discord.HTTPException, AttributeError):
+        return None
+
+
+async def handle_mute_reaction(payload, added):
+    thread = await ask_thread_of(payload)
+    if thread is None:
+        return
+    user = payload.member   # 取消反應時 Discord 不會附上 member，要自己抓
+    if user is None:
+        try:
+            user = await thread.guild.fetch_member(payload.user_id)
+        except discord.HTTPException:
+            user = None
+    staff = is_staff(user) if user else payload.user_id in REVIEWER_IDS
+    asker = payload.user_id == await thread_asker_id(thread)
+    change = conversation.mute_change(added, staff, asker, muted.get(thread.id))
+    if change == "mute":
+        mute_thread(thread, "reaction", user or await bot.fetch_user(payload.user_id))
+    elif change == "unmute":
+        muted.pop(thread.id)
+        print(f"[靜音] 「{thread.name}」恢復自動回答（{user or payload.user_id}）")
+
+
 @bot.event
 async def on_raw_reaction_add(payload):
     if payload.user_id == bot.user.id:
@@ -636,6 +701,9 @@ async def on_raw_reaction_add(payload):
             if info:
                 await handle_review(payload, info)
             return
+        if str(payload.emoji) == MUTE_EMOJI:
+            await handle_mute_reaction(payload, added=True)
+            return
         info = answers.get(payload.message_id)
         if info and str(payload.emoji) in (THUMBS_UP, THUMBS_DOWN):
             await handle_feedback(payload, info, added=True)
@@ -645,12 +713,17 @@ async def on_raw_reaction_add(payload):
 
 @bot.event
 async def on_raw_reaction_remove(payload):
-    info = answers.get(payload.message_id)
-    if info and str(payload.emoji) in (THUMBS_UP, THUMBS_DOWN) and payload.user_id != bot.user.id:
-        try:
+    if payload.user_id == bot.user.id:
+        return
+    try:
+        if str(payload.emoji) == MUTE_EMOJI:
+            await handle_mute_reaction(payload, added=False)
+            return
+        info = answers.get(payload.message_id)
+        if info and str(payload.emoji) in (THUMBS_UP, THUMBS_DOWN):
             await handle_feedback(payload, info, added=False)
-        except Exception as e:
-            print(f"[反應] 處理失敗：{e!r}")
+    except Exception as e:
+        print(f"[反應] 處理失敗：{e!r}")
 
 
 # ───────────── 作業健檢 ─────────────
@@ -903,15 +976,26 @@ async def on_message(message):
                 print(f"[審核] 處理回覆失敗：{e!r}")
         return
 
+    in_ask = message.channel.id == ASK_CHANNEL_ID
+    in_thread = isinstance(message.channel, discord.Thread) and message.channel.parent_id == ASK_CHANNEL_ID
+    if not (in_ask or in_thread):
+        return
+    # 老師／管理員發言：不回答（公告、在串裡補充說明）；在串裡發言 = 老師接手，之後這串都不自動回答
+    # 老師想讓機器人回答時要 @機器人（只看內文的 @，回覆時的提及不算，免得老師回覆機器人糾正時被當成提問），
+    # 在已靜音的串裡也可以這樣叫它回答一次
+    staff = is_staff(message.author)
+    if staff and bot.user.id not in message.raw_mentions:
+        if in_thread and not muted.get(message.channel.id):
+            mute_thread(message.channel, "teacher", message.author)
+        return
+    if in_thread and not staff and muted.get(message.channel.id):
+        return   # 老師接手或有人按了 🔇
+
     # 作業健檢：有 .blend 附檔就只做檢查
     blends = blend_attachments(message) if BLEND_CHECK else []
     if blends:
-        if message.channel.id == ASK_CHANNEL_ID:
-            thread = await message.create_thread(name=f"作業健檢：{blends[0].filename}"[:50])
-        elif isinstance(message.channel, discord.Thread) and message.channel.parent_id == ASK_CHANNEL_ID:
-            thread = message.channel
-        else:
-            return
+        thread = await message.create_thread(name=f"作業健檢：{blends[0].filename}"[:50]) if in_ask \
+            else message.channel
         for att in blends[:2]:
             await run_homework_check(message, thread, att)
         return
@@ -921,17 +1005,14 @@ async def on_message(message):
         return
 
     # 情況一：在提問頻道發新問題 → 開討論串
-    if message.channel.id == ASK_CHANNEL_ID:
+    if in_ask:
         thread = await message.create_thread(name=message.content[:50] or "截圖提問")
         messages = [{"role": "user", "content": message.content}]
 
     # 情況二：在機器人開的討論串裡追問
-    elif (isinstance(message.channel, discord.Thread)
-          and message.channel.parent_id == ASK_CHANNEL_ID):
+    else:
         thread = message.channel
         messages = await build_history(thread, message, bot.user)
-    else:
-        return
 
     vision = None
     search_text = None

@@ -37,6 +37,12 @@ class JsonIndex:
                 del self.data[k]
         self.save()
 
+    def pop(self, msg_id):
+        value = self.data.pop(str(msg_id), None)
+        if value is not None:
+            self.save()
+        return value
+
     def items(self):
         return self.data.items()
 

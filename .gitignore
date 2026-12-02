@@ -13,6 +13,8 @@ image_notes.json
 feedback_log.csv
 answer_index.json
 review_index.json
+muted_threads.json
+*.json.tmp
 
 # Python virtual environment and per-machine launcher (created by install.ps1)
 .venv/

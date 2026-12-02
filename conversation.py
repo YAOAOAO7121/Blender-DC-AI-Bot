@@ -49,6 +49,26 @@ def assemble_history(msgs, bot_user_id, notes, starter=None):
     return history
 
 
+def mute_change(added, by_staff, by_asker, current):
+    """有人對討論串按／取消靜音反應時要做什麼：回傳 "mute"、"unmute" 或 None
+
+    added：True = 按下，False = 取消
+    by_staff：按的人是老師或管理員；by_asker：按的人是開串的學生
+    current：這個串目前的靜音紀錄（None = 沒靜音），有 "reason"："teacher"（老師接手）或 "reaction"
+
+    - 老師或提問者按下 → 靜音
+    - 老師取消 → 解除（包括老師接手的靜音）
+    - 提問者取消 → 只能解除反應造成的靜音，不能解除老師接手
+    - 其他同學按或取消 → 不理"""
+    if added:
+        return "mute" if (by_staff or by_asker) and current is None else None
+    if current is None:
+        return None
+    if by_staff or (by_asker and current.get("reason") == "reaction"):
+        return "unmute"
+    return None
+
+
 def recent_messages(fetched_newest_first, current):
     """把「從最新往回抓」的訊息轉成由舊到新，並確保 current 是最後一則
 
