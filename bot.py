@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 load_dotenv()   # 要在 import llm 之前載入設定
 
 import admin
+import conversation
 import feedback
 import homework_check as homework_check_module
 import llm
@@ -780,21 +781,18 @@ async def tutorial_footer(keywords, exclude=()):
         f"{l['kind']} [{l['title'][:70]}](<{l['url']}>)" for l in links)
 
 
-async def build_history(thread, bot_user):
-    """把討論串裡的訊息整理成對話紀錄，讓 AI 能接續追問"""
-    history = []
-    async for msg in thread.history(limit=30, oldest_first=True):
-        if (not msg.content and str(msg.id) not in image_notes) or msg.content.startswith(("🔎", "🩺 收到", "收到QQ")):
-            continue
-        role = "assistant" if msg.author == bot_user else "user"
-        content = re.sub(r"\n+-# .*$", "", msg.content, flags=re.M)   # 去掉附註小字
-        if role == "user" and str(msg.id) in image_notes:
-            content = image_notes[str(msg.id)]
-        if history and history[-1]["role"] == role:
-            history[-1]["content"] += "\n" + content
-        else:
-            history.append({"role": role, "content": content})
-    return history   # 開頭是機器人的回答也先留著：呼叫端補上第一題後才會變成「問→答→問」
+async def build_history(thread, message, bot_user):
+    """把討論串裡的訊息整理成對話紀錄，讓 AI 能接續追問
+    - 從最新往回抓 30 則（history 不給 after 時預設是從最舊的開始抓，長串會讀到舊問題）
+    - 觸發這次回答的 message 一定排在最後
+    - 開串的原始問題在提問頻道裡，另外抓來補在最前面"""
+    fetched = [m async for m in thread.history(limit=30)]
+    msgs = conversation.recent_messages(fetched, message)
+    try:
+        starter = await thread.parent.fetch_message(thread.id)
+    except discord.NotFound:   # 開串訊息被刪掉了
+        starter = None
+    return conversation.assemble_history(msgs, bot_user.id, image_notes, starter)
 
 
 def is_vague(latest, combined):
@@ -931,17 +929,7 @@ async def on_message(message):
     elif (isinstance(message.channel, discord.Thread)
           and message.channel.parent_id == ASK_CHANNEL_ID):
         thread = message.channel
-        messages = await build_history(thread, bot.user)
-        try:
-            starter = await message.channel.parent.fetch_message(thread.id)
-            messages.insert(0, {"role": "user", "content": image_notes.get(str(starter.id), starter.content)})
-            if len(messages) > 1 and messages[1]["role"] == "user":
-                messages[0]["content"] += "\n" + messages.pop(1)["content"]
-        except discord.NotFound:
-            pass
-        # 舊版的 bug：先刪掉開頭的機器人回答再補第一題，結果第一題和追問黏成同一句、前一次的回答也不見了
-        while messages and messages[0]["role"] != "user":
-            messages.pop(0)
+        messages = await build_history(thread, message, bot.user)
     else:
         return
 

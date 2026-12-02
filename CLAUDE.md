@@ -20,6 +20,7 @@
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe -X utf8 bot.py                      # 啟動（要先開 Ollama）；正式執行用 start-bot.bat
 python -X utf8 knowledge.py Blender 5.0 合成器怎麼啟用        # 看這題在 knowledge_local_ai 查到哪些段落、覆蓋率、分類（只查已核對層，不含舊筆記後備）
+python -X utf8 tests/test_history.py                         # 討論串對話整理（不用 .env、不花額度）
 python tests/test_persona.py [--local] [問題]                 # 語氣與拆訊息效果
 python tests/test_vision.py tests/IMG_7920.png [問題]
 python tests/test_vision.py --links 布林運算 Boolean
@@ -62,6 +63,7 @@ python homework_check.py 作業.blend                           # 會在目前�
 - **語氣**：`persona/小樽_完整.md` 給 Gemini、`persona/小樽_精簡.md` 給本地小模型，第一行 `# 說明` 不送出，每題重讀。機器人只模仿語氣、**不自稱小樽或老師**；請學生問老師時說「問小樽」。本地模型額外的格式規則在 `bot.py` 的 `LOCAL_RULES`、`LOCAL_TONE`、`LOCAL_PARTIAL`。
 - **`admin.py`**：老師用的斜線指令 `/語氣`（查看／修改／上傳／還原）、`/用詞`、`/試答`。權限是 `REVIEWER_IDS` 或「管理伺服器」，回覆都是 ephemeral，指令同步到每個伺服器。改語氣前自動備份到 `persona/歷史/`；`persona/歷史/` 和 `persona/用詞替換.txt` 是每台電腦自己的設定（gitignored），用詞替換檔不存在時會自動建立預設規則。`try_answer()` 走同樣的查詢與回答流程，但不上網、不存檔、不記錄。
 - **作業健檢**：`homework_check.py` 用 `blender -b --factory-startup --disable-autoexec 檔案.blend --python blend_check/check_blend.py -- out.json out.png` 在暫存資料夾檢查，一次一個（`Semaphore(1)`）。`check_blend.py` 跑在 **Blender 內建的 Python** 裡（`bpy`、`bmesh`），不能 import 專案模組，而且必須只讀不寫。
+- **`conversation.py`**：純函式（不讀設定、不連 Discord），把討論串訊息整理成對話紀錄。`build_history` 用 `thread.history(limit=30)` 從最新往回抓（不給 `after` 時 discord.py 會從最舊的抓），觸發的訊息一定排最後、比它新的不放進這次。
 - **`feedback.py`**：`JsonIndex` 把訊息 ID 對應到題目／筆記（`answer_index.json`、`review_index.json`），重開機器人後 👍/👎 和審核反應仍然有效。
 
 ### Windows 安裝與啟動
