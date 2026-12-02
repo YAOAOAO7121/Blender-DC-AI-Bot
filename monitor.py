@@ -71,7 +71,7 @@ class Alerts:
                              "請確認老師電腦的 Ollama 有開；這段時間會改用 Gemini 回答（比較花額度）")
 
 
-STAT_NAMES = ("answered", "failed", "timeout", "web", "gemini_calls", "gemini_failed", "thumbs_down", "homework")
+STAT_NAMES = ("answered", "failed", "timeout", "blocked", "web", "gemini_calls", "gemini_failed", "thumbs_down", "homework")
 
 
 class DailyStats:
@@ -121,6 +121,8 @@ def format_report(day, s):
         f"- Gemini 呼叫 {s.get('gemini_calls', 0)} 次，失敗 {s.get('gemini_failed', 0)} 次",
         f"- 👎 {s.get('thumbs_down', 0)} 個",
     ]
+    if s.get("blocked"):
+        lines.append(f"- 擋下 {s['blocked']} 則（越獄句型或不當回答，詳情看 logs/bot.log 的 [擋下]）")
     if s.get("homework"):
         lines.append(f"- 作業健檢 {s['homework']} 份")
     return "\n".join(lines)

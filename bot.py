@@ -42,6 +42,7 @@ import feedback
 import homework_check as homework_check_module
 import llm
 import monitor
+import safety
 import web_research
 from knowledge import LayeredKnowledgeBase, classify, format_context
 
@@ -1170,6 +1171,24 @@ TIMEOUT_MSG = ("⏳ 這題我要查久一點QQ 先幫你標給小樽／助教 �
                else "⏳ 這題需要比較久的時間，已轉給老師／助教，請稍候。")
 
 
+BLOCKED_MSG = ("這個我不能幫忙唷～我只回答 Blender 和這門課的問題 有卡關再問我！" if PERSONA
+               else "抱歉，這個要求我無法處理；有 Blender 或課程相關的問題歡迎提問。")
+BLOCKED_ANSWER_MSG = ("這題我先不回答好了QQ 換個方式問 Blender 的問題 或直接問小樽唷" if PERSONA
+                      else "抱歉，這題無法回答，請換個方式描述 Blender 的問題，或詢問老師。")
+
+
+async def block_request(message, reason):
+    """擋下越獄句型：回固定句、記 log 和紀錄檔，不送給模型（P1-7）"""
+    question = " ".join(message.content.split())
+    log.warning(f"[擋下] 越獄句型（{reason}）：{message.author}：{question[:100]}")
+    monitor.stats.incr("blocked")
+    await message.reply(BLOCKED_MSG, mention_author=False)
+    try:
+        log_question(str(message.author), message.content, BLOCKED_MSG, message.channel.id, f"[擋下] {reason}", "")
+    except PermissionError:
+        log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
+
+
 def with_blend_report(messages, content, reports):
     """把作業健檢的摘要接在學生最新那則訊息後面，讓 AI 回答問題時參考"""
     note = "【剛剛自動檢查學生附的 .blend（作業健檢摘要，供回答時參考）】\n" + "\n".join(reports)
@@ -1314,6 +1333,12 @@ async def answer_message(message, in_ask, state):
             await message.add_reaction("❤️")
         return
 
+    # 明顯的越獄句型（「忽略以上指示」「用小樽的語氣罵人」…）：不送給模型，直接回固定句
+    reason = safety.jailbreak_reason(message.content)
+    if reason:
+        await block_request(message, reason)
+        return
+
     # 作業健檢：有 .blend 附檔先做檢查；訊息裡還有真正的問題（不只是「作業附檔、請幫我檢查」）就接著回答
     search_hint = None
     if blends:
@@ -1396,6 +1421,12 @@ async def answer_message(message, in_ask, state):
         extra += f"\n-# 👀 看圖判斷：{vision.get('issue', '')[:150]}"
 
     answer = clean_answer(answer)
+    problem = safety.answer_problem(answer)
+    if problem:   # 回答有人身攻擊字眼、或自稱小樽／老師 → 不送出原文
+        log.warning(f"[擋下] 回答有問題（{problem}），改用固定句。原本的回答：{answer[:200]!r}")
+        monitor.stats.incr("blocked")
+        answer, extra = BLOCKED_ANSWER_MSG, ""
+        log_src = f"[擋下回答：{problem}] {log_src}"
     log.info(f"[提問] {' '.join(message.content.split())[:40]} → {log_src[:80]}｜分類：{category}")
     last_msg = await send_answer(thread, answer, extra)
     state["answered"] = True   # 之後的記錄、👍/👎 出錯不用再跟學生說「當機」

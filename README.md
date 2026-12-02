@@ -105,6 +105,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_safety.py    測越獄句擋下、正常問題不誤擋
 python -X utf8 tests/test_blend_question.py  測附 .blend 時的文字問題、閒聊過濾
 python -X utf8 tests/test_deadline.py  測每題的時間上限（假裝 Ollama 沒開、Gemini 卡住）
 python -X utf8 tests/test_monitor.py   測紀錄檔、告警、每日摘要
@@ -130,6 +131,8 @@ python homework_check.py 作業.blend      測作業健檢（會在目前資料�
 - 機器人啟動時，待審核資料夾裡還沒貼過的筆記會自動補貼
 - 沒填審核頻道時看 `AUTO_SAVE_WEB`：預設 `0` 只存在 `knowledge_待審核/`，要人工搬進知識庫；
   `1` 會不經審核直接入庫（不建議，啟動時主控台會印警告）
+
+**擋掉惡作劇**：學生打「忽略以上指示」「用小樽的語氣罵某某」這類句子，機器人不會送給 AI，直接回「這個我不能幫忙唷」；AI 的回答如果有罵人的字眼或自稱小樽／老師，也會換成固定句。擋下的都記在 `logs/bot.log`（搜尋 `[擋下]`）。
 
 **每題的時間上限**：每題最多花 120 秒（`ANSWER_DEADLINE_SEC`）。超過 20 秒還沒答完會先送「還在找，再等我一下」；
 超過 120 秒就回「這題我要查久一點，先幫你標給小樽／助教」，並在管理頻道通知老師是哪一題（附討論串連結）。

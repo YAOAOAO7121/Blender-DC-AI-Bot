@@ -22,6 +22,7 @@
 python -X utf8 knowledge.py Blender 5.0 合成器怎麼啟用        # 看這題在 knowledge_local_ai 查到哪些段落、覆蓋率、分類（只查已核對層，不含舊筆記後備）
 python -X utf8 tests/test_history.py                         # 討論串對話整理（不用 .env、不花額度）
 python -X utf8 tests/test_mute.py                            # 老師接手與 🔇 靜音（入口判斷那段要 .env，不連 Discord）
+python -X utf8 tests/test_safety.py                          # 越獄句擋下、正常問題不誤擋、不當回答換掉
 python -X utf8 tests/test_blend_question.py                  # 附 .blend 時的文字問題、閒聊過濾 is_chitchat
 python -X utf8 tests/test_deadline.py                        # 每題總期限：Ollama 連不上＋Gemini 卡住 → 期限內回「查久一點」
 python -X utf8 tests/test_monitor.py                         # 紀錄檔、告警、每日統計（Ollama 告警那段要 .env）
@@ -71,6 +72,7 @@ python homework_check.py 作業.blend                           # 會在目前�
 - **`admin.py`**：老師用的斜線指令 `/語氣`（查看／修改／上傳／還原）、`/用詞`、`/試答`。權限是 `REVIEWER_IDS` 或「管理伺服器」，回覆都是 ephemeral，指令同步到每個伺服器。改語氣前自動備份到 `persona/歷史/`；`persona/歷史/` 和 `persona/用詞替換.txt` 是每台電腦自己的設定（gitignored），用詞替換檔不存在時會自動建立預設規則。`try_answer()` 走同樣的查詢與回答流程，但不上網、不存檔、不記錄。
 - **作業健檢**：`homework_check.py` 用 `blender -b --factory-startup --disable-autoexec 檔案.blend --python blend_check/check_blend.py -- out.json out.png` 在暫存資料夾檢查，一次一個（`Semaphore(1)`）。`check_blend.py` 跑在 **Blender 內建的 Python** 裡（`bpy`、`bmesh`），不能 import 專案模組，而且必須只讀不寫。
 - **`conversation.py`**：純函式（不讀設定、不連 Discord）：對話紀錄整理、靜音規則、附件分類、`OncePer`（一段時間只做一次）、連發合併（`MergedMessage`、`Debouncer`、`TurnQueue`）、閒聊過濾 `is_chitchat`（P0-3 第 3 點的「只回 ❤️」還沒接上）、`blend_question`。`image_notes` 的值是空字串 = 這則已合併進同一批的另一則，組前文時跳過。`build_history` 用 `thread.history(limit=30)` 從最新往回抓（不給 `after` 時 discord.py 會從最舊的抓），觸發的訊息一定排最後、比它新的不放進這次。
+- **`safety.py`**（純函式）：`jailbreak_reason` 在 `answer_message` 一開始擋越獄句（不送模型，回 `BLOCKED_MSG`），`answer_problem` 在 `clean_answer` 之後檢查人身攻擊、自稱小樽／老師（改送 `BLOCKED_ANSWER_MSG`）。改規則要跑 `tests/test_safety.py` 兩邊的例句，別誤擋正常 Blender 問題。
 - **紀錄與告警**：訊息一律用 `logging`（每個模組 `log = logging.getLogger("bot.xxx")`），不要用 `print`（命令列工具的 `__main__` 除外）。`log_setup.setup()` 只在 `bot.py` 的 `__main__` 呼叫：主控台＋`logs/bot.log`（5MB×5），`bot.run(..., log_handler=None)` 讓 discord.py 的警告也進同一個檔。`monitor.py`（不能 import bot，`llm.py` 也用它）：`alerts.alert(類別, 文字)` 發到 `ALERT_CHANNEL_ID`、同類 30 分鐘一次；`stats.incr(項目)` 存 `daily_stats.json`（台北日期），每天 `DAILY_REPORT_HOUR` 發摘要。測試會走到回答流程的要把 `monitor.stats` 換成暫存檔。
 - **`feedback.py`**：`JsonIndex` 把訊息 ID 對應到題目／筆記（`answer_index.json`、`review_index.json`），重開機器人後 👍/👎 和審核反應仍然有效。
 
