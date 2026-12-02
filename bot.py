@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import time
 
 import discord
 from dotenv import load_dotenv
@@ -65,6 +66,8 @@ REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID") or 0)   # 老師審核頻
 REVIEWER_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("REVIEWER_IDS", ""))}  # 誰可以審核；空白 = 審核頻道裡的人都可以
 BLEND_CHECK = os.getenv("BLEND_CHECK", "1") == "1"      # 1 = 學生丟 .blend 就做作業健檢
 MUTE_EMOJI = os.getenv("MUTE_EMOJI", "🔇").strip() or "🔇"   # 老師或提問者對討論串按這個反應 → 不再自動回答
+ANSWER_DEADLINE_SEC = float(os.getenv("ANSWER_DEADLINE_SEC", "120"))   # 每題最多花幾秒（看圖＋查資料＋回答）
+PROGRESS_AFTER_SEC = float(os.getenv("PROGRESS_AFTER_SEC", "20"))     # 超過幾秒還沒答完就先送「還在找」；0 = 不送
 MERGE_WAIT_SEC = float(os.getenv("MERGE_WAIT_SEC", "4"))   # 同一人在這幾秒內連發的訊息合併成一題；0 = 不等
 ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID") or 0) or REVIEW_CHANNEL_ID   # 告警和每日摘要發到哪；沒填 = 審核頻道
 DAILY_REPORT_HOUR = int(os.getenv("DAILY_REPORT_HOUR", "22"))   # 每天幾點（台北時間）發摘要；-1 = 不發
@@ -1155,6 +1158,129 @@ async def handle_message(message, state):
         turns.release(tid)
 
 
+TIMED_OUT = object()   # compose_answer 回傳這個 = 這題的總期限到了
+PROGRESS_MSG = ("⏳ 這題比較難 我還在找 再等我一下下~" if PERSONA
+                else "⏳ 還在查資料，請再稍等一下。")
+TIMEOUT_MSG = ("⏳ 這題我要查久一點QQ 先幫你標給小樽／助教 他們看到會來回你～" if PERSONA
+               else "⏳ 這題需要比較久的時間，已轉給老師／助教，請稍候。")
+
+
+async def send_progress_later(thread):
+    """超過 PROGRESS_AFTER_SEC 秒還沒答完 → 送一則進度訊息（只送一次；答完就被取消）"""
+    if not (0 < PROGRESS_AFTER_SEC < ANSWER_DEADLINE_SEC):
+        return
+    await asyncio.sleep(PROGRESS_AFTER_SEC)
+    try:
+        await thread.send(PROGRESS_MSG)
+    except Exception as e:
+        log.warning(f"[進度] 送不出去：{e!r}")
+
+
+async def report_timeout(message, thread, shots):
+    """這題超過總期限：跟學生說會請老師看、記進紀錄、通知管理頻道"""
+    monitor.stats.incr("failed")
+    monitor.stats.incr("timeout")
+    question = " ".join(message.content.split()) or "（只有截圖）"
+    log.warning(f"[逾時] 超過 {ANSWER_DEADLINE_SEC:.0f} 秒沒答完：{question[:60]}")
+    await thread.send(TIMEOUT_MSG)
+    link = getattr(thread, "jump_url", "")
+    monitor.alerts.alert(f"timeout:{thread.id}",
+                         f"有一題超過 {ANSWER_DEADLINE_SEC:.0f} 秒還沒答完，已請同學等小樽／助教回覆：\n"
+                         f"> {question[:200]}\n{link}")
+    asked = message.content + (f"［附 {len(shots)} 張截圖］" if shots else "")
+    try:
+        log_question(str(message.author), asked, "（超過時間沒答完，已轉給老師／助教）", thread.id, "[逾時]", "")
+    except PermissionError:
+        log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
+
+
+async def compose_answer(message, thread, messages, shots, ctx):
+    """看截圖 → 查資料 → 產生回答。回傳 (answer, extra, log_src, category, vision, used_web)；
+    已經跟學生說明過（截圖看不懂、ERROR_MSG）回傳 None；時間用完回傳 TIMED_OUT"""
+    vision = None
+    search_text = None
+    if shots:
+        try:
+            async with thread.typing():
+                result = await read_screenshot(message, shots)
+        except Exception as e:
+            if llm.deadline_passed():
+                return TIMED_OUT
+            log.warning(f"[截圖] 看圖失敗：{e!r}"[:200])
+            result = None
+        if result is None:
+            await thread.send("截圖我暫時看不太懂QQ 可以用文字描述一下你做到哪一步、畫面哪裡怪怪的嗎~"
+                              if PERSONA else "目前無法讀取截圖，請用文字描述你遇到的問題。")
+            return None
+        full, search_text, vision = result
+        # 讓後面的 AI 看到截圖描述（換掉這則訊息的原文，或補一則）
+        last = messages[-1]
+        if last["role"] == "user" and message.content and last["content"].endswith(message.content):
+            last["content"] = last["content"][:-len(message.content)] + full
+        elif last["role"] == "user" and not last["content"].strip():
+            last["content"] = full
+        else:
+            messages.append({"role": "user", "content": full})
+        log.info(f"[截圖] {vision.get('issue', '')[:60]}")
+
+    user_msgs = [m["content"] for m in messages if m["role"] == "user"]
+    _followup.set(len(messages) > 1)
+    latest = search_text or user_msgs[-1]
+    combined = latest if len(user_msgs) == 1 else user_msgs[0] + "\n" + latest
+    # 先只用最新那句查（追問「那要怎麼綁骨架」不該拿到第一題布林運算的資料）；
+    # 查不到才合併第一題一起查（像「那第二步呢」這種要靠前文才看得懂的追問）
+    query, hits = find_kb(latest, combined)
+    hits = focus_hits(hits)
+    if query is None:
+        # 知識庫沒資料 → 上網查：完整的問題只查它自己，看不懂的短追問才帶上第一題
+        query = combined if is_vague(latest, combined) else latest
+    category = classify(kb, query)
+    if category == "未分類" and combined != query:
+        category = classify(kb, combined)
+
+    # 延伸教學連結和回答同時進行，不拖慢回答
+    tutorial_task = ctx["tutorial"] = asyncio.create_task(tutorial_footer(tutorial_keywords(hits, query)))
+    used_web = False   # 每日摘要要算「上網查詢的比例」
+    async with thread.typing():
+        try:
+            answer = None
+            if hits:
+                answer, engine = await answer_from_kb(messages, hits, query)
+                if answer is None:
+                    log.info("[本地模型判斷] 課程資料不足以回答 → 改上網查")
+                    tutorial_task.cancel()   # 原本是照知識庫的資料找連結，這題其實不是在講那個 → 重找
+                    hits = []
+                    tutorial_task = ctx["tutorial"] = asyncio.create_task(
+                        tutorial_footer(tutorial_keywords([], query)))
+            if answer is not None:
+                titles = "；".join(dict.fromkeys(c.title for _, c in hits))
+                links = list(dict.fromkeys(u for _, c in hits for u in c.links))
+                extra = ""
+                if links:   # 這段資料是之前上網整理的 → 把原始連結也給學生
+                    extra += "\n\n🔗 **參考連結**\n" + "\n".join(
+                        f"{i}. <{u}>" for i, u in enumerate(links[:4], 1))
+                if SHOW_SOURCES:
+                    extra += f"\n-# 📚 參考課程資料：{titles}｜🤖 {md(engine)}｜🏷️ {category}"
+                log_src = f"[{engine}] {titles}"
+            elif WEB_SEARCH:
+                used_web = True
+                answer, extra, log_src = await answer_from_web(messages, query, thread)
+            else:
+                answer, _ = await general_answer(messages)
+                extra = "\n\n-# 📚 課程資料裡沒有這題，以上是 AI 的一般知識，建議再確認" if SHOW_SOURCES else ""
+                log_src = "（無）"
+        except Exception as e:
+            if isinstance(e, llm.DeadlineExceeded) or llm.deadline_passed():
+                return TIMED_OUT   # 時間用完造成的失敗 → 回「查久一點」，不是「當機」
+            monitor.stats.incr("failed")
+            await thread.send(ERROR_MSG)
+            log.error(f"[錯誤] 產生回答失敗：{e!r}")
+            tutorial_task.cancel()
+            return None
+    return answer, extra, log_src, category, vision, used_web
+
+
+
 async def answer_message(message, in_ask, state):
     """回答一題（message 可能是合併好的 MergedMessage）"""
     state["reply_to"] = message.channel   # 從這裡開始是要回答的訊息：出錯時至少回一句 ERROR_MSG
@@ -1198,88 +1324,40 @@ async def answer_message(message, in_ask, state):
     if notice:   # 例如「影片我看不了」，文字和截圖還是照樣回答
         await thread.send(notice)
 
-    vision = None
-    search_text = None
-    if shots:
-        try:
-            async with thread.typing():
-                result = await read_screenshot(message, shots)
-        except Exception as e:
-            log.warning(f"[截圖] 看圖失敗：{e!r}"[:200])
-            result = None
-        if result is None:
-            await thread.send("截圖我暫時看不太懂QQ 可以用文字描述一下你做到哪一步、畫面哪裡怪怪的嗎~"
-                              if PERSONA else "目前無法讀取截圖，請用文字描述你遇到的問題。")
-            return
-        full, search_text, vision = result
-        # 讓後面的 AI 看到截圖描述（換掉這則訊息的原文，或補一則）
-        last = messages[-1]
-        if last["role"] == "user" and message.content and last["content"].endswith(message.content):
-            last["content"] = last["content"][:-len(message.content)] + full
-        elif last["role"] == "user" and not last["content"].strip():
-            last["content"] = full
-        else:
-            messages.append({"role": "user", "content": full})
-        log.info(f"[截圖] {vision.get('issue', '')[:60]}")
-
-    user_msgs = [m["content"] for m in messages if m["role"] == "user"]
-    _followup.set(len(messages) > 1)
-    latest = search_text or user_msgs[-1]
-    combined = latest if len(user_msgs) == 1 else user_msgs[0] + "\n" + latest
-    # 先只用最新那句查（追問「那要怎麼綁骨架」不該拿到第一題布林運算的資料）；
-    # 查不到才合併第一題一起查（像「那第二步呢」這種要靠前文才看得懂的追問）
-    query, hits = find_kb(latest, combined)
-    hits = focus_hits(hits)
-    if query is None:
-        # 知識庫沒資料 → 上網查：完整的問題只查它自己，看不懂的短追問才帶上第一題
-        query = combined if is_vague(latest, combined) else latest
-    category = classify(kb, query)
-    if category == "未分類" and combined != query:
-        category = classify(kb, combined)
-
-    # 延伸教學連結和回答同時進行，不拖慢回答
-    tutorial_task = asyncio.create_task(tutorial_footer(tutorial_keywords(hits, query)))
-    used_web = False   # 每日摘要要算「上網查詢的比例」
-    async with thread.typing():
-        try:
-            answer = None
-            if hits:
-                answer, engine = await answer_from_kb(messages, hits, query)
-                if answer is None:
-                    log.info("[本地模型判斷] 課程資料不足以回答 → 改上網查")
-                    tutorial_task.cancel()   # 原本是照知識庫的資料找連結，這題其實不是在講那個 → 重找
-                    hits = []
-                    tutorial_task = asyncio.create_task(tutorial_footer(tutorial_keywords([], query)))
-            if answer is not None:
-                titles = "；".join(dict.fromkeys(c.title for _, c in hits))
-                links = list(dict.fromkeys(u for _, c in hits for u in c.links))
-                extra = ""
-                if links:   # 這段資料是之前上網整理的 → 把原始連結也給學生
-                    extra += "\n\n🔗 **參考連結**\n" + "\n".join(
-                        f"{i}. <{u}>" for i, u in enumerate(links[:4], 1))
-                if SHOW_SOURCES:
-                    extra += f"\n-# 📚 參考課程資料：{titles}｜🤖 {md(engine)}｜🏷️ {category}"
-                log_src = f"[{engine}] {titles}"
-            elif WEB_SEARCH:
-                used_web = True
-                answer, extra, log_src = await answer_from_web(messages, query, thread)
-            else:
-                answer, _ = await general_answer(messages)
-                extra = "\n\n-# 📚 課程資料裡沒有這題，以上是 AI 的一般知識，建議再確認" if SHOW_SOURCES else ""
-                log_src = "（無）"
-        except Exception as e:
-            monitor.stats.incr("failed")
-            await thread.send(ERROR_MSG)
-            log.error(f"[錯誤] 產生回答失敗：{e!r}")
-            tutorial_task.cancel()
-            return
+    # 總期限：看截圖、查資料、產生回答加起來最多 ANSWER_DEADLINE_SEC 秒（各階段的等待也會被縮短，見 llm.stage_timeout）
+    end = time.monotonic() + ANSWER_DEADLINE_SEC
+    ctx = {}   # compose_answer 會把延伸教學的 task 放這裡，逾時要取消
+    token = llm.set_deadline(ANSWER_DEADLINE_SEC)
+    progress = asyncio.create_task(send_progress_later(thread))
+    try:
+        async with asyncio.timeout(ANSWER_DEADLINE_SEC):
+            result = await compose_answer(message, thread, messages, shots, ctx)
+    except TimeoutError:
+        result = TIMED_OUT
+    finally:
+        progress.cancel()
+        llm.clear_deadline(token)
+    if result is TIMED_OUT:
+        if ctx.get("tutorial"):
+            ctx["tutorial"].cancel()
+        await report_timeout(message, thread, shots)
+        return
+    if result is None:
+        return   # 已經跟學生說了（截圖看不懂、ERROR_MSG）
+    answer, extra, log_src, category, vision, used_web = result
+    tutorial_task = ctx["tutorial"]
 
     # 延伸教學連結：網路查的回答已經附了參考連結，就不重複
     # 延伸教學（中文影片／文章優先）：跟上面參考連結重複的會拿掉
+    # 只用總期限剩下的時間等，等不到就不附（不能為了連結讓回答超過期限）
     shown = set(re.findall(r"<(https?://[^>]+)>", extra))
     try:
-        tut = await tutorial_task
-    except asyncio.CancelledError:
+        left = end - time.monotonic()
+        if left <= 0:
+            tutorial_task.cancel()
+            raise TimeoutError
+        tut = await asyncio.wait_for(tutorial_task, left)
+    except (asyncio.CancelledError, TimeoutError):
         tut = ""
     if shown and tut:
         tut = "\n".join(l for l in tut.split("\n") if not any(u in l for u in shown))

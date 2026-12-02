@@ -4,10 +4,12 @@ AI 模型呼叫：本地模型（Ollama）與 Gemini API
 messages 格式：[{"role": "user" 或 "assistant", "content": "..."}]
 """
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import re
+import time
 
 import httpx
 from google import genai
@@ -40,11 +42,52 @@ except Exception:
     _s2tw = None
 
 
+# ───────────── 每題的總期限（P1-2）─────────────
+# bot.py 回答一題前 set_deadline(秒)；這題裡每次呼叫模型的等待時間 = min(原本的設定, 總期限剩下的時間)，
+# 剩下不到 DEADLINE_MARGIN 秒就直接丟 DeadlineExceeded，不再開始新的呼叫或重試
+DEADLINE_MARGIN = 0.5
+_deadline = contextvars.ContextVar("deadline", default=None)   # time.monotonic() 的截止時間；None = 沒有期限
+
+
+class DeadlineExceeded(RuntimeError):
+    """這題的總期限到了（呼叫端看到要回「這題我要查久一點」，不是一般的錯誤）"""
+
+
+def set_deadline(seconds):
+    return _deadline.set(time.monotonic() + seconds)
+
+
+def clear_deadline(token):
+    _deadline.reset(token)
+
+
+def time_left():
+    """總期限還剩幾秒；沒有期限回傳 None"""
+    end = _deadline.get()
+    return None if end is None else end - time.monotonic()
+
+
+def deadline_passed():
+    left = time_left()
+    return left is not None and left <= DEADLINE_MARGIN
+
+
+def stage_timeout(cap):
+    """這個階段最多能等幾秒：原本的設定和總期限剩餘時間取較小的"""
+    left = time_left()
+    if left is None:
+        return cap
+    if left <= DEADLINE_MARGIN:
+        raise DeadlineExceeded("這題的回答時間用完了")
+    return min(cap, left - DEADLINE_MARGIN)
+
+
 def to_traditional(text):
     return _s2tw(text) if _s2tw else text
 
 
 async def _ollama(system_prompt, messages, temperature, num_predict, timeout):
+    timeout = stage_timeout(timeout)
     payload = {
         "model": LOCAL_MODEL,
         "messages": [{"role": "system", "content": system_prompt}] + messages[-6:],
@@ -162,15 +205,18 @@ async def _gemini_call(model, contents, config):
     """呼叫一次 Gemini，超過 GEMINI_TIMEOUT 秒沒回應就放棄。
     google-genai 預設沒有等待上限，Gemini 偶爾會「完全不回」，不設上限會一直卡住，
     呼叫端的本地模型備援也永遠輪不到（卡住不算失敗）"""
+    limit = stage_timeout(GEMINI_TIMEOUT)
     monitor.stats.incr("gemini_calls")
     try:
         return await asyncio.wait_for(
             _gemini.aio.models.generate_content(model=model, contents=contents, config=config),
-            GEMINI_TIMEOUT)
+            limit)
     except asyncio.TimeoutError:
         monitor.stats.incr("gemini_failed")
-        log.warning(f"[Gemini] {model} 等了 {GEMINI_TIMEOUT:.0f} 秒沒有回應，放棄這次（改用備案）")
-        raise RuntimeError(f"Gemini 逾時（{GEMINI_TIMEOUT:.0f} 秒）") from None
+        log.warning(f"[Gemini] {model} 等了 {limit:.0f} 秒沒有回應，放棄這次（改用備案）")
+        if deadline_passed():
+            raise DeadlineExceeded(f"Gemini 等到這題的總期限都沒回應（{limit:.0f} 秒）") from None
+        raise RuntimeError(f"Gemini 逾時（{limit:.0f} 秒）") from None
     except Exception:
         monitor.stats.incr("gemini_failed")
         raise
@@ -180,6 +226,8 @@ async def _gemini_generate(contents, config):
     """呼叫 Gemini（含重試）；最後還是失敗就記一次「連續失敗」，連續 3 次會通知管理頻道"""
     try:
         resp = await _gemini_retry(contents, config)
+    except DeadlineExceeded:
+        raise   # 這題的時間用完，不算 Gemini 本身失敗（逾時另外通知）
     except Exception as e:
         monitor.alerts.gemini_failed(e)
         raise
@@ -196,7 +244,7 @@ async def _gemini_retry(contents, config):
             return await _gemini_call(GEMINI_MODEL, contents, config)
         except Exception as e:
             msg = str(e)
-            if msg.startswith("Gemini 逾時"):
+            if msg.startswith("Gemini 逾時") or isinstance(e, DeadlineExceeded):
                 raise
             temporary = any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
                                                "500", "INTERNAL", "overloaded", "high demand"))
@@ -205,6 +253,9 @@ async def _gemini_retry(contents, config):
                 return await _gemini_call(GEMINI_FALLBACK, contents, config)
             if not temporary or attempt == GEMINI_RETRIES:
                 raise
+            left = time_left()
+            if left is not None and delay >= left - DEADLINE_MARGIN:
+                raise   # 等完再試也趕不上這題的期限 → 不等了，交給呼叫端
             log.warning(f"[Gemini] 暫時無法使用（{msg[:30]}…），{delay} 秒後重試（{attempt}/{GEMINI_RETRIES - 1}）")
             await asyncio.sleep(delay)
             delay *= 3

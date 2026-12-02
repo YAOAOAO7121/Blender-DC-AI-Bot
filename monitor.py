@@ -71,7 +71,7 @@ class Alerts:
                              "請確認老師電腦的 Ollama 有開；這段時間會改用 Gemini 回答（比較花額度）")
 
 
-STAT_NAMES = ("answered", "failed", "web", "gemini_calls", "gemini_failed", "thumbs_down", "homework")
+STAT_NAMES = ("answered", "failed", "timeout", "web", "gemini_calls", "gemini_failed", "thumbs_down", "homework")
 
 
 class DailyStats:
@@ -115,7 +115,8 @@ def format_report(day, s):
     ratio = f"{web / answered:.0%}" if answered else "—"
     lines = [
         f"📊 **今日摘要（{day[5:].replace('-', '/')}）**",
-        f"- 回答 {answered} 題，失敗 {s.get('failed', 0)} 題",
+        f"- 回答 {answered} 題，失敗 {s.get('failed', 0)} 題"
+        + (f"（其中超過時間 {s['timeout']} 題）" if s.get("timeout") else ""),
         f"- 上網查詢 {web} 題（佔 {ratio}）",
         f"- Gemini 呼叫 {s.get('gemini_calls', 0)} 次，失敗 {s.get('gemini_failed', 0)} 次",
         f"- 👎 {s.get('thumbs_down', 0)} 個",

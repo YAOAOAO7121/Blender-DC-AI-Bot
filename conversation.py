@@ -10,7 +10,7 @@ import re
 import time
 
 # 機器人自己的狀態訊息（不是回答），不放進對話紀錄
-BOT_STATUS_PREFIXES = ("🔎", "🩺 收到", "收到QQ")
+BOT_STATUS_PREFIXES = ("🔎", "🩺 收到", "收到QQ", "⏳")   # ⏳ = 還在找／查久一點（P1-2）
 
 
 def assemble_history(msgs, bot_user_id, notes, starter=None):

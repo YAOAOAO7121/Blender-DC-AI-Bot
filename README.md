@@ -105,6 +105,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_deadline.py  測每題的時間上限（假裝 Ollama 沒開、Gemini 卡住）
 python -X utf8 tests/test_monitor.py   測紀錄檔、告警、每日摘要
 python -X utf8 tests/test_merge.py     測連發合併成一題、回答中進來的排隊
 python -X utf8 tests/test_inputs.py    測影片、太大的圖、私訊等收不了的輸入，以及出錯時的回覆
@@ -128,6 +129,9 @@ python homework_check.py 作業.blend      測作業健檢（會在目前資料�
 - 機器人啟動時，待審核資料夾裡還沒貼過的筆記會自動補貼
 - 沒填審核頻道時看 `AUTO_SAVE_WEB`：預設 `0` 只存在 `knowledge_待審核/`，要人工搬進知識庫；
   `1` 會不經審核直接入庫（不建議，啟動時主控台會印警告）
+
+**每題的時間上限**：每題最多花 120 秒（`ANSWER_DEADLINE_SEC`）。超過 20 秒還沒答完會先送「還在找，再等我一下」；
+超過 120 秒就回「這題我要查久一點，先幫你標給小樽／助教」，並在管理頻道通知老師是哪一題（附討論串連結）。
 
 **紀錄檔與告警**：機器人的訊息除了顯示在視窗，也會存到 `logs/bot.log`（自動重啟後還在，出問題時把這個檔案給助教或開發者看）。
 出狀況時（Gemini 連續失敗、Ollama 沒開）會在管理頻道（`ALERT_CHANNEL_ID`，沒填就用審核頻道）發告警，同一類 30 分鐘只發一次；
