@@ -26,9 +26,9 @@ import contextvars
 import csv
 import datetime
 import json
+import logging
 import os
 import re
-import traceback
 
 import discord
 from dotenv import load_dotenv
@@ -40,8 +40,11 @@ import conversation
 import feedback
 import homework_check as homework_check_module
 import llm
+import monitor
 import web_research
 from knowledge import LayeredKnowledgeBase, classify, format_context
+
+log = logging.getLogger("bot")
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 ASK_CHANNEL_ID = int(os.getenv("ASK_CHANNEL_ID"))
@@ -63,6 +66,8 @@ REVIEWER_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("REVIEWER_IDS", "")
 BLEND_CHECK = os.getenv("BLEND_CHECK", "1") == "1"      # 1 = 學生丟 .blend 就做作業健檢
 MUTE_EMOJI = os.getenv("MUTE_EMOJI", "🔇").strip() or "🔇"   # 老師或提問者對討論串按這個反應 → 不再自動回答
 MERGE_WAIT_SEC = float(os.getenv("MERGE_WAIT_SEC", "4"))   # 同一人在這幾秒內連發的訊息合併成一題；0 = 不等
+ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID") or 0) or REVIEW_CHANNEL_ID   # 告警和每日摘要發到哪；沒填 = 審核頻道
+DAILY_REPORT_HOUR = int(os.getenv("DAILY_REPORT_HOUR", "22"))   # 每天幾點（台北時間）發摘要；-1 = 不發
 if REVIEW_CHANNEL_ID:
     AUTO_SAVE_WEB = False   # 有審核頻道 → 網路筆記一律先等老師審核
 THUMBS_UP, THUMBS_DOWN = "👍", "👎"
@@ -110,7 +115,7 @@ def system_prompt(local=False):
     if PERSONA:
         text = load_persona("小樽_精簡.md" if local else "小樽_完整.md")
         if not text:
-            print("⚠️ 讀不到 persona/ 裡的語氣檔，改用一般助教口吻")
+            log.warning("⚠️ 讀不到 persona/ 裡的語氣檔，改用一般助教口吻")
     version_rule = "\n【知識版本】通用概念可直接回答；選單、快捷鍵或操作步驟若未指定 Blender 版本且課程沒有預設版本，先詢問是 4.2 或 5.0。只使用資料標明的適用版本；不支援的版本不得套用另一版步驟。資料屬 source_checked 僅代表已核對來源，不可稱為教師已審核。使用外部教材時，保留來源作者及網址。資料屬 legacy-unverified 是尚未逐段審核、版本未標示的舊課程筆記：可以用來回答，但選單名稱或步驟可能因 4.2／5.0 而不同，要提醒同學介面若對不上就告訴你版本。"
     configured_version = os.getenv("KB_VERSION", "")
     if configured_version:
@@ -245,7 +250,7 @@ def upgrade_log_file():
     rows = [LOG_HEADER] + [r[:5] + [""] + r[5:] for r in rows[1:]]
     with open(LOG_FILE, "w", newline="", encoding="utf-8-sig") as f:
         csv.writer(f).writerows(rows)
-    print("已更新 questions_log.csv 欄位（新增「參考資料」）")
+    log.info("已更新 questions_log.csv 欄位（新增「參考資料」）")
 
 
 def backfill_categories():
@@ -269,7 +274,7 @@ def backfill_categories():
         with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
             csv.writer(f).writerows(rows)
         os.replace(tmp, LOG_FILE)
-        print(f"已幫 {changed} 筆舊紀錄補上分類")
+        log.info(f"已幫 {changed} 筆舊紀錄補上分類")
 
 
 def log_question(user, question, answer, thread_id, sources, category=""):
@@ -334,7 +339,7 @@ async def answer_from_kb(messages, hits, query):
             }]
             return await local_answer(system_prompt(local=True), local_msgs), f"本地模型 {llm.LOCAL_MODEL}"
         except Exception as e:
-            print(f"[本地模型] 失敗，改用 Gemini：{e!r}")
+            log.warning(f"[本地模型] 失敗，改用 Gemini：{e!r}")
     return (await llm.gemini_chat(system_prompt() + KB_FOUND.format(context=context), messages),
             "Gemini（本地模型未啟用或失敗）")
 
@@ -346,7 +351,7 @@ async def general_answer(messages):
     except Exception as e:
         if not USE_LOCAL:
             raise
-        print(f"[Gemini] 失敗，改用本地模型：{e!r}"[:200])
+        log.warning(f"[Gemini] 失敗，改用本地模型：{e!r}"[:200])
         return await local_answer(system_prompt(local=True) + KB_NONE, messages), f"本地模型 {llm.LOCAL_MODEL}"
 
 
@@ -375,7 +380,7 @@ async def answer_from_web(messages, question, thread):
         try:
             keywords = await llm.local_keywords(question)
         except Exception as e:
-            print(f"[搜尋關鍵字] 本地模型產生失敗，改用問題裡的英文術語：{e!r}"[:200])
+            log.warning(f"[搜尋關鍵字] 本地模型產生失敗，改用問題裡的英文術語：{e!r}"[:200])
             keywords = web_research.heuristic_keywords(question) or None
     pages = await web_research.research(question, keywords)
     if not pages:
@@ -390,7 +395,7 @@ async def answer_from_web(messages, question, thread):
     except Exception as e:
         if not USE_LOCAL:
             raise
-        print(f"[Gemini] 整理網頁失敗，改用本地模型：{e!r}"[:200])
+        log.warning(f"[Gemini] 整理網頁失敗，改用本地模型：{e!r}"[:200])
         answer = await local_from_pages(messages, pages)
         extra = ("\n\n🔗 **參考連結**\n" + link_list(pages[:2])
                  + f"\n-# ⚠️ Gemini 暫時忙線，這次由本地模型 {md(llm.LOCAL_MODEL)} 根據網頁回答，沒有存進知識庫，請再確認")
@@ -411,13 +416,13 @@ async def answer_from_web(messages, question, thread):
 
     if data.get("note", "").strip():
         saved = save_web_note(data.get("note_title") or question[:20], data["note"], used, question)
-        print(f"[知識庫] 新增筆記：{saved}")
+        log.info(f"[知識庫] 新增筆記：{saved}")
         log_src += f"｜存檔：{saved}"
         if REVIEW_CHANNEL_ID:
             try:
                 await post_review(os.path.join(BASE, saved), question, used, thread)
             except Exception as e:
-                print(f"[審核] 貼到審核頻道失敗：{e!r}")
+                log.warning(f"[審核] 貼到審核頻道失敗：{e!r}")
         if SHOW_SOURCES:
             if REVIEW_CHANNEL_ID:
                 extra += "\n-# 📝 已把這題整理成筆記，等小樽審核後就會加進課程資料"
@@ -490,7 +495,7 @@ async def add_feedback_buttons(msg, message, question, category, source, thread)
         await msg.add_reaction(THUMBS_UP)
         await msg.add_reaction(THUMBS_DOWN)
     except discord.HTTPException as e:
-        print(f"[回饋] 加不了反應（機器人需要「新增反應」權限）：{e}")
+        log.warning(f"[回饋] 加不了反應（機器人需要「新增反應」權限）：{e}")
 
 
 async def handle_feedback(payload, info, added):
@@ -499,7 +504,9 @@ async def handle_feedback(payload, info, added):
     is_asker = payload.user_id == info.get("asker_id")
     feedback.log_feedback(str(user), "按下" if added else "取消", emoji, is_asker, info,
                           payload.channel_id, payload.message_id)
-    print(f"[回饋] {user} {'按下' if added else '取消'} {emoji}：{info.get('question', '')[:30]}")
+    log.info(f"[回饋] {user} {'按下' if added else '取消'} {emoji}：{info.get('question', '')[:30]}")
+    if added and emoji == THUMBS_DOWN:
+        monitor.stats.incr("thumbs_down")
     if not (added and emoji == THUMBS_DOWN) or info.get("reported"):
         return
     info["reported"] = True     # 同一則回答只通知一次
@@ -535,7 +542,7 @@ async def post_review(path, question, pages, thread=None):
     """把待審核的筆記貼到審核頻道，附上 .md 檔，加 ✅/❌"""
     channel = bot.get_channel(REVIEW_CHANNEL_ID)
     if channel is None:
-        print(f"⚠️ 找不到審核頻道 {REVIEW_CHANNEL_ID}（ID 對嗎？機器人看得到那個頻道嗎？）")
+        log.warning(f"⚠️ 找不到審核頻道 {REVIEW_CHANNEL_ID}（ID 對嗎？機器人看得到那個頻道嗎？）")
         return
     body = note_body(path)
     preview = body if len(body) <= 1100 else body[:1100] + "\n…（完整內容看附檔）"
@@ -601,13 +608,13 @@ async def handle_review(payload, info):
         info.update(status="rejected", path=new, by=str(user))
         status = f"❌ **已退回**（{user.display_name}），沒有加進知識庫 → `{new}`"
     reviews.set(payload.message_id, info)
-    print(f"[審核] {status}")
+    log.info(f"[審核] {status}")
     channel = bot.get_channel(payload.channel_id)
     try:
         msg = await channel.fetch_message(payload.message_id)
         await msg.edit(content=(status + "\n" + msg.content)[:2000])
     except discord.HTTPException as e:
-        print(f"[審核] 更新訊息失敗：{e}")
+        log.warning(f"[審核] 更新訊息失敗：{e}")
 
 
 async def handle_review_reply(message):
@@ -661,7 +668,7 @@ def is_staff(user):
 def mute_thread(thread, reason, user):
     muted.set(thread.id, {"reason": reason, "by": str(user), "by_id": user.id,
                           "time": datetime.datetime.now().isoformat(timespec="seconds")})
-    print(f"[靜音] 「{thread.name}」不再自動回答（{'老師接手' if reason == 'teacher' else MUTE_EMOJI}：{user}）")
+    log.info(f"[靜音] 「{thread.name}」不再自動回答（{'老師接手' if reason == 'teacher' else MUTE_EMOJI}：{user}）")
 
 
 async def ask_thread_of(payload):
@@ -703,7 +710,7 @@ async def handle_mute_reaction(payload, added):
         mute_thread(thread, "reaction", user or await bot.fetch_user(payload.user_id))
     elif change == "unmute":
         muted.pop(thread.id)
-        print(f"[靜音] 「{thread.name}」恢復自動回答（{user or payload.user_id}）")
+        log.info(f"[靜音] 「{thread.name}」恢復自動回答（{user or payload.user_id}）")
 
 
 @bot.event
@@ -723,7 +730,7 @@ async def on_raw_reaction_add(payload):
         if info and str(payload.emoji) in (THUMBS_UP, THUMBS_DOWN):
             await handle_feedback(payload, info, added=True)
     except Exception as e:
-        print(f"[反應] 處理失敗：{e!r}")
+        log.warning(f"[反應] 處理失敗：{e!r}")
 
 
 @bot.event
@@ -738,7 +745,7 @@ async def on_raw_reaction_remove(payload):
         if info and str(payload.emoji) in (THUMBS_UP, THUMBS_DOWN):
             await handle_feedback(payload, info, added=False)
     except Exception as e:
-        print(f"[反應] 處理失敗：{e!r}")
+        log.warning(f"[反應] 處理失敗：{e!r}")
 
 
 # ───────────── 作業健檢 ─────────────
@@ -751,7 +758,7 @@ async def run_homework_check(message, thread, att):
         return
     if not homework_check_module.find_blender():
         await thread.send("作業健檢暫時不能用（這台電腦找不到 Blender），先找助教或小樽看唷")
-        print("⚠️ 找不到 Blender：請在 .env 設定 BLENDER_PATH")
+        log.warning("⚠️ 找不到 Blender：請在 .env 設定 BLENDER_PATH")
         return
     waiting = homework_check_module.queue_size()
     await thread.send(f"🩺 收到 `{att.filename}`！檢查中，大概半分鐘～"
@@ -768,14 +775,15 @@ async def run_homework_check(message, thread, att):
         if preview:
             await thread.send(file=discord.File(preview, filename="健檢預覽.png"))
         await thread.send("-# 有看不懂的地方 直接在這個討論串問我唷")
-        print(f"[作業健檢] {message.author} {att.filename} → {summary}")
+        log.info(f"[作業健檢] {message.author} {att.filename} → {summary}")
+        monitor.stats.incr("homework")
         await add_feedback_buttons(msg, message, f"［作業健檢］{att.filename}", "作業健檢", summary, thread)
         log_question(str(message.author), f"［作業健檢］{att.filename} {message.content}".strip(),
                      text, thread.id, f"[作業健檢] {summary}", "作業健檢")
     except PermissionError:
-        print("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
+        log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
     except Exception as e:
-        print(f"[作業健檢] 失敗：{e!r}"[:500])
+        log.warning(f"[作業健檢] 失敗：{e!r}"[:500])
         await thread.send("檢查的時候出錯了QQ 可能檔案壞掉、太大，或是用比較新的 Blender 存的，先找助教看看唷")
     finally:
         if tmp:
@@ -804,7 +812,7 @@ def save_image_note(msg_id, text):
         with open(IMAGE_NOTE_FILE, "w", encoding="utf-8") as f:
             json.dump(image_notes, f, ensure_ascii=False)
     except OSError as e:
-        print(f"[截圖] 描述存檔失敗：{e}")
+        log.warning(f"[截圖] 描述存檔失敗：{e}")
 
 
 async def read_screenshot(message, attachments):
@@ -854,7 +862,7 @@ async def tutorial_footer(keywords, exclude=()):
     try:
         links = await asyncio.wait_for(web_research.tutorial_links(zh, en, max_links=TUTORIAL_MAX), timeout=20)
     except Exception as e:
-        print(f"[延伸教學] 搜尋失敗：{e!r}")
+        log.warning(f"[延伸教學] 搜尋失敗：{e!r}")
         return ""
     links = [l for l in links if l["url"] not in exclude]
     if not links:
@@ -893,7 +901,7 @@ def find_kb(latest, combined):
             return False
         cov = kb.coverage(q, found[:3])
         if cov < KB_MIN_COVERAGE:
-            print(f"[知識庫] 關鍵字覆蓋率 {cov:.2f} < {KB_MIN_COVERAGE}，資料不是在講這題")
+            log.info(f"[知識庫] 關鍵字覆蓋率 {cov:.2f} < {KB_MIN_COVERAGE}，資料不是在講這題")
         return cov >= KB_MIN_COVERAGE
 
     L = kb.search(latest, k=5)
@@ -917,41 +925,84 @@ async def on_ready():
     try:
         backfill_categories()
     except PermissionError:
-        print("⚠️ questions_log.csv 被其他程式開著（Excel？），這次沒有補分類")
+        log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這次沒有補分類")
+    if ALERT_CHANNEL_ID:
+        monitor.alerts.sender = send_alert   # 之後的告警（Gemini 連續失敗、Ollama 掛掉）發到管理頻道
+        if not bot.get_channel(ALERT_CHANNEL_ID):
+            log.warning(f"⚠️ 找不到管理頻道 {ALERT_CHANNEL_ID}（ALERT_CHANNEL_ID），告警只會記在 logs/bot.log")
+    start_daily_report()
     if USE_LOCAL:
         ok, names = await llm.local_available()
         if ok:
-            print(f"本地模型就緒：{llm.LOCAL_MODEL}")
+            log.info(f"本地模型就緒：{llm.LOCAL_MODEL}")
             good, info = await llm.local_selftest()
             if not good:
-                print(f"⚠️ 本地模型 {llm.LOCAL_MODEL} 試答不正常：{info}")
-                print("   這通常是「只會思考」的模型（例如新版的 qwen3:4b），回答會一直改用 Gemini。")
-                print(f"   建議改用不思考的版本：ollama pull {llm.SUGGESTED_INSTRUCT}，"
-                      f"再把 .env 的 LOCAL_MODEL 改成 {llm.SUGGESTED_INSTRUCT}")
+                log.warning(f"⚠️ 本地模型 {llm.LOCAL_MODEL} 試答不正常：{info}\n"
+                            "   這通常是「只會思考」的模型（例如新版的 qwen3:4b），回答會一直改用 Gemini。\n"
+                            f"   建議改用不思考的版本：ollama pull {llm.SUGGESTED_INSTRUCT}，"
+                            f"再把 .env 的 LOCAL_MODEL 改成 {llm.SUGGESTED_INSTRUCT}")
         else:
-            print(f"⚠️ 找不到本地模型 {llm.LOCAL_MODEL}（Ollama 有開嗎？已安裝：{names or '無'}），會改用 Gemini")
-    print(f"語氣：{'小樽（persona/）' if PERSONA else '一般助教'}")
+            log.warning(f"⚠️ 找不到本地模型 {llm.LOCAL_MODEL}（Ollama 有開嗎？已安裝：{names or '無'}），會改用 Gemini")
+            if not names:   # 一個模型都沒列出來 = Ollama 根本沒開
+                monitor.alerts.ollama_down("機器人啟動時連不上 Ollama")
+    log.info(f"語氣：{'小樽（persona/）' if PERSONA else '一般助教'}")
     if REVIEW_CHANNEL_ID:
         if bot.get_channel(REVIEW_CHANNEL_ID):
-            print(f"審核頻道：#{bot.get_channel(REVIEW_CHANNEL_ID).name}（網路筆記要老師按 {APPROVE} 才入庫）")
+            log.info(f"審核頻道：#{bot.get_channel(REVIEW_CHANNEL_ID).name}（網路筆記要老師按 {APPROVE} 才入庫）")
             try:
                 await post_pending_drafts()
             except Exception as e:
-                print(f"[審核] 補貼待審核筆記失敗：{e!r}")
+                log.warning(f"[審核] 補貼待審核筆記失敗：{e!r}")
         else:
-            print(f"⚠️ 找不到審核頻道 {REVIEW_CHANNEL_ID}，網路筆記會先存在 knowledge_待審核/")
+            log.warning(f"⚠️ 找不到審核頻道 {REVIEW_CHANNEL_ID}，網路筆記會先存在 knowledge_待審核/")
     elif AUTO_SAVE_WEB and WEB_SEARCH:
-        print("\n" + "!" * 64 + "\n"
-              "⚠️⚠️ AUTO_SAVE_WEB=1 而且沒有設定 REVIEW_CHANNEL_ID：\n"
-              "   AI 從網路整理的筆記會「沒經過審核」直接存進 knowledge/網路整理/，\n"
-              "   之後會被當成課程資料拿來回答（網頁寫錯或過時，錯誤會一直累積）。\n"
-              "   建議在 .env 改成 AUTO_SAVE_WEB=0，或填 REVIEW_CHANNEL_ID 讓老師先審核。\n"
-              + "!" * 64 + "\n")
+        log.warning("\n" + "!" * 64 + "\n"
+                    "⚠️⚠️ AUTO_SAVE_WEB=1 而且沒有設定 REVIEW_CHANNEL_ID：\n"
+                    "   AI 從網路整理的筆記會「沒經過審核」直接存進 knowledge/網路整理/，\n"
+                    "   之後會被當成課程資料拿來回答（網頁寫錯或過時，錯誤會一直累積）。\n"
+                    "   建議在 .env 改成 AUTO_SAVE_WEB=0，或填 REVIEW_CHANNEL_ID 讓老師先審核。\n"
+                    + "!" * 64 + "\n")
     if BLEND_CHECK:
         b = homework_check_module.find_blender()
-        print(f"作業健檢：{b}" if b else "⚠️ 作業健檢：找不到 Blender，請在 .env 設定 BLENDER_PATH")
+        if b:
+            log.info(f"作業健檢：{b}")
+        else:
+            log.warning("⚠️ 作業健檢：找不到 Blender，請在 .env 設定 BLENDER_PATH")
     await admin.sync_commands(tree, bot.guilds)
-    print(f"已上線：{bot.user}")
+    log.info(f"已上線：{bot.user}")
+
+
+# ───────────── 告警與每日摘要（P1-9）─────────────
+
+async def send_alert(text):
+    channel = bot.get_channel(ALERT_CHANNEL_ID)
+    if channel is not None:
+        await channel.send(text[:1900])
+
+
+_daily_task = None
+
+
+def start_daily_report():
+    """每天 DAILY_REPORT_HOUR 點（台北時間）在管理頻道發摘要；斷線重連時 on_ready 會再跑一次，只開一個"""
+    global _daily_task
+    if _daily_task is not None or not (0 <= DAILY_REPORT_HOUR <= 23):
+        return
+    _daily_task = asyncio.create_task(daily_report_loop())
+
+
+async def daily_report_loop():
+    while True:
+        await asyncio.sleep(monitor.seconds_until(DAILY_REPORT_HOUR))
+        try:
+            day = monitor.today()
+            text = monitor.format_report(day, monitor.stats.get(day))
+            log.info("[每日摘要]\n" + text)
+            if ALERT_CHANNEL_ID:
+                await send_alert(text)
+        except Exception as e:
+            log.warning(f"[每日摘要] 發送失敗：{e!r}")
+        await asyncio.sleep(60)   # 避免同一分鐘內又算到「今天的這個時間」再發一次
 
 
 @bot.event
@@ -1027,18 +1078,19 @@ def new_state():
 
 
 async def report_error(message, state, e):
-    print(f"[錯誤] 處理訊息失敗（{getattr(message.channel, 'name', '私訊')}）：{e!r}")
-    traceback.print_exc()
+    log.error(f"[錯誤] 處理訊息失敗（{getattr(message.channel, 'name', '私訊')}）：{e!r}",
+              exc_info=(type(e), e, e.__traceback__))
     target = state["reply_to"]
     if target is None or state["answered"]:   # 不是要回答的訊息，或回答已經送出（之後的記錄、按鈕出錯）
         return
+    monitor.stats.incr("failed")
     try:
         if target is message.channel:   # 還沒開串（或就在串裡）→ 回覆原訊息，看得出是哪一題
             await message.reply(ERROR_MSG, mention_author=False)
         else:
             await target.send(ERROR_MSG)
     except Exception as e2:
-        print(f"[錯誤] 連錯誤訊息都送不出去：{e2!r}")
+        log.error(f"[錯誤] 連錯誤訊息都送不出去：{e2!r}")
 
 
 merger = conversation.Debouncer(MERGE_WAIT_SEC)   # 同一人在同一個地方連發 → 合併成一題
@@ -1055,7 +1107,7 @@ async def handle_message(message, state):
             try:
                 await handle_review_reply(message)
             except Exception as e:
-                print(f"[審核] 處理回覆失敗：{e!r}")
+                log.warning(f"[審核] 處理回覆失敗：{e!r}")
         return
 
     in_ask = message.channel.id == ASK_CHANNEL_ID
@@ -1080,18 +1132,18 @@ async def handle_message(message, state):
     # 討論串 ID：提問頻道的新問題會用第一則開串，ID 就是第一則的 ID
     tid = batch[0].id if in_ask else message.channel.id
     if not turns.offer(tid, batch):
-        print(f"[排隊] 討論串 {tid} 正在回答，{len(batch)} 則訊息等這次回答完再一起回")
+        log.info(f"[排隊] 討論串 {tid} 正在回答，{len(batch)} 則訊息等這次回答完再一起回")
         return
     try:
         first = True
         while batch:
             if not first and muted.get(tid):
-                print(f"[排隊] 討論串 {tid} 回答期間被靜音，排隊的 {len(batch)} 則不回答")
+                log.info(f"[排隊] 討論串 {tid} 回答期間被靜音，排隊的 {len(batch)} 則不回答")
                 break
             # 提問頻道的第一批：用第一則開串；討論串裡（含排隊的）：以最後一則為準
             merged = conversation.MergedMessage(batch, anchor="first" if in_ask and first else "last")
             if len(merged) > 1:
-                print(f"[合併] {len(merged)} 則訊息當成一題：{merged.content[:40]!r}")
+                log.info(f"[合併] {len(merged)} 則訊息當成一題：{merged.content[:40]!r}")
             turn_state = state if first else new_state()
             try:
                 await answer_message(merged, in_ask and first, turn_state)
@@ -1153,7 +1205,7 @@ async def answer_message(message, in_ask, state):
             async with thread.typing():
                 result = await read_screenshot(message, shots)
         except Exception as e:
-            print(f"[截圖] 看圖失敗：{e!r}"[:200])
+            log.warning(f"[截圖] 看圖失敗：{e!r}"[:200])
             result = None
         if result is None:
             await thread.send("截圖我暫時看不太懂QQ 可以用文字描述一下你做到哪一步、畫面哪裡怪怪的嗎~"
@@ -1168,7 +1220,7 @@ async def answer_message(message, in_ask, state):
             last["content"] = full
         else:
             messages.append({"role": "user", "content": full})
-        print(f"[截圖] {vision.get('issue', '')[:60]}")
+        log.info(f"[截圖] {vision.get('issue', '')[:60]}")
 
     user_msgs = [m["content"] for m in messages if m["role"] == "user"]
     _followup.set(len(messages) > 1)
@@ -1187,13 +1239,14 @@ async def answer_message(message, in_ask, state):
 
     # 延伸教學連結和回答同時進行，不拖慢回答
     tutorial_task = asyncio.create_task(tutorial_footer(tutorial_keywords(hits, query)))
+    used_web = False   # 每日摘要要算「上網查詢的比例」
     async with thread.typing():
         try:
             answer = None
             if hits:
                 answer, engine = await answer_from_kb(messages, hits, query)
                 if answer is None:
-                    print("[本地模型判斷] 課程資料不足以回答 → 改上網查")
+                    log.info("[本地模型判斷] 課程資料不足以回答 → 改上網查")
                     tutorial_task.cancel()   # 原本是照知識庫的資料找連結，這題其實不是在講那個 → 重找
                     hits = []
                     tutorial_task = asyncio.create_task(tutorial_footer(tutorial_keywords([], query)))
@@ -1208,14 +1261,16 @@ async def answer_message(message, in_ask, state):
                     extra += f"\n-# 📚 參考課程資料：{titles}｜🤖 {md(engine)}｜🏷️ {category}"
                 log_src = f"[{engine}] {titles}"
             elif WEB_SEARCH:
+                used_web = True
                 answer, extra, log_src = await answer_from_web(messages, query, thread)
             else:
                 answer, _ = await general_answer(messages)
                 extra = "\n\n-# 📚 課程資料裡沒有這題，以上是 AI 的一般知識，建議再確認" if SHOW_SOURCES else ""
                 log_src = "（無）"
         except Exception as e:
+            monitor.stats.incr("failed")
             await thread.send(ERROR_MSG)
-            print("錯誤：", repr(e))
+            log.error(f"[錯誤] 產生回答失敗：{e!r}")
             tutorial_task.cancel()
             return
 
@@ -1235,32 +1290,42 @@ async def answer_message(message, in_ask, state):
         extra += f"\n-# 👀 看圖判斷：{vision.get('issue', '')[:150]}"
 
     answer = clean_answer(answer)
-    print(f"[提問] {' '.join(message.content.split())[:40]} → {log_src[:80]}｜分類：{category}")
+    log.info(f"[提問] {' '.join(message.content.split())[:40]} → {log_src[:80]}｜分類：{category}")
     last_msg = await send_answer(thread, answer, extra)
     state["answered"] = True   # 之後的記錄、👍/👎 出錯不用再跟學生說「當機」
+    monitor.stats.incr("answered")
+    if used_web:
+        monitor.stats.incr("web")
     asked = message.content + (f"［附 {len(shots)} 張截圖］" if shots else "")
     try:
         log_question(str(message.author), asked, answer, thread.id, log_src, category)
     except PermissionError:
-        print("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
+        log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
     await add_feedback_buttons(last_msg, message, asked, category, log_src, thread)
 
 
 if __name__ == "__main__":   # 讓 test_persona.py 可以 import 這個檔案而不啟動機器人
     import sys
+    import log_setup
+    log_setup.setup()   # 主控台＋logs/bot.log（只有正式啟動才寫檔，測試 import bot 不會）
+    log.info("──────── 機器人啟動 ────────")
     # 設定錯誤（重開也沒用）→ 印出說明並回傳 3，啟動機器人.bat 看到 3 就停住、不再自動重啟
     if not (DISCORD_TOKEN or "").strip():
-        print("\n❌ .env 裡沒有填 DISCORD_TOKEN")
+        log.error("\n❌ .env 裡沒有填 DISCORD_TOKEN")
         sys.exit(3)
     try:
-        bot.run(DISCORD_TOKEN.strip().strip('"').strip("'"))
+        # log_handler=None：discord.py 不另外設自己的主控台輸出，它的警告和錯誤走上面設好的紀錄檔
+        bot.run(DISCORD_TOKEN.strip().strip('"').strip("'"), log_handler=None)
     except discord.LoginFailure:
-        print("\n❌ Discord Token 無效，機器人無法登入。\n"
-              "   可能是貼錯（貼成 Application ID 或 Client Secret），或之後又按過 Reset Token 讓舊的失效。\n"
-              "   到 Discord Developer Portal → 你的應用程式 → Bot → Reset Token → Copy，\n"
-              "   再重新執行 install.bat（或直接改 .env 的 DISCORD_TOKEN）")
+        log.error("\n❌ Discord Token 無效，機器人無法登入。\n"
+                  "   可能是貼錯（貼成 Application ID 或 Client Secret），或之後又按過 Reset Token 讓舊的失效。\n"
+                  "   到 Discord Developer Portal → 你的應用程式 → Bot → Reset Token → Copy，\n"
+                  "   再重新執行 install.bat（或直接改 .env 的 DISCORD_TOKEN）")
         sys.exit(3)
     except discord.PrivilegedIntentsRequired:
-        print("\n❌ 還沒開啟 Message Content Intent。\n"
-              "   到 Discord Developer Portal → 你的應用程式 → Bot → 打開「Message Content Intent」→ Save Changes")
+        log.error("\n❌ 還沒開啟 Message Content Intent。\n"
+                  "   到 Discord Developer Portal → 你的應用程式 → Bot → 打開「Message Content Intent」→ Save Changes")
         sys.exit(3)
+    except Exception:
+        log.exception("❌ 機器人意外結束")   # 記進 log 檔再結束，start-bot.bat 會自動重啟
+        raise

@@ -14,6 +14,10 @@ feedback_log.csv
 answer_index.json
 review_index.json
 muted_threads.json
+
+# 紀錄檔與每日統計（每台電腦自己的）
+logs/
+daily_stats.json
 *.json.tmp
 
 # Python virtual environment and per-machine launcher (created by install.ps1)

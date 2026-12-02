@@ -5,12 +5,17 @@ messages 格式：[{"role": "user" 或 "assistant", "content": "..."}]
 """
 import asyncio
 import json
+import logging
 import os
 import re
 
 import httpx
 from google import genai
 from google.genai import types
+
+import monitor
+
+log = logging.getLogger("bot.llm")
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 LOCAL_MODEL = os.getenv("LOCAL_MODEL", "qwen2.5:3b")
@@ -53,7 +58,11 @@ async def _ollama(system_prompt, messages, temperature, num_predict, timeout):
         if msgs and msgs[-1]["role"] == "user" and "/no_think" not in msgs[-1]["content"]:
             msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + " /no_think"}
     async with httpx.AsyncClient(timeout=timeout) as c:
-        r = await c.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        try:
+            r = await c.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:   # Ollama 沒開或掛了 → 通知管理頻道
+            monitor.alerts.ollama_down(f"{OLLAMA_URL} {e!r}")
+            raise
         r.raise_for_status()
         text = r.json()["message"]["content"]
         return strip_thinking(text)
@@ -135,7 +144,7 @@ async def local_judge(question, context, timeout=60):
               "資料只是提到相關名詞、但沒有講到問題真正問的東西 → 回答「不能」。\n"
               "只回答「能」或「不能」。")
     text = to_traditional(await _ollama(JUDGE_SYSTEM, [{"role": "user", "content": prompt}], 0, 5, timeout))
-    print(f"[本地模型判斷] 資料能否回答：{text!r}")
+    log.info(f"[本地模型判斷] 資料能否回答：{text!r}")
     return not text.startswith(("不", "否", "no", "No"))
 
 
@@ -153,16 +162,32 @@ async def _gemini_call(model, contents, config):
     """呼叫一次 Gemini，超過 GEMINI_TIMEOUT 秒沒回應就放棄。
     google-genai 預設沒有等待上限，Gemini 偶爾會「完全不回」，不設上限會一直卡住，
     呼叫端的本地模型備援也永遠輪不到（卡住不算失敗）"""
+    monitor.stats.incr("gemini_calls")
     try:
         return await asyncio.wait_for(
             _gemini.aio.models.generate_content(model=model, contents=contents, config=config),
             GEMINI_TIMEOUT)
     except asyncio.TimeoutError:
-        print(f"[Gemini] {model} 等了 {GEMINI_TIMEOUT:.0f} 秒沒有回應，放棄這次（改用備案）")
+        monitor.stats.incr("gemini_failed")
+        log.warning(f"[Gemini] {model} 等了 {GEMINI_TIMEOUT:.0f} 秒沒有回應，放棄這次（改用備案）")
         raise RuntimeError(f"Gemini 逾時（{GEMINI_TIMEOUT:.0f} 秒）") from None
+    except Exception:
+        monitor.stats.incr("gemini_failed")
+        raise
 
 
 async def _gemini_generate(contents, config):
+    """呼叫 Gemini（含重試）；最後還是失敗就記一次「連續失敗」，連續 3 次會通知管理頻道"""
+    try:
+        resp = await _gemini_retry(contents, config)
+    except Exception as e:
+        monitor.alerts.gemini_failed(e)
+        raise
+    monitor.alerts.gemini_ok()
+    return resp
+
+
+async def _gemini_retry(contents, config):
     """呼叫 Gemini；遇到忙線、額度暫滿這類暫時性錯誤會等一下再重試。
     逾時不重試，直接丟出例外，讓呼叫端改用本地模型（再等一次通常也一樣卡）"""
     delay = 2
@@ -176,11 +201,11 @@ async def _gemini_generate(contents, config):
             temporary = any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
                                                "500", "INTERNAL", "overloaded", "high demand"))
             if temporary and attempt == GEMINI_RETRIES and GEMINI_FALLBACK:
-                print(f"[Gemini] {GEMINI_MODEL} 一直忙線，改用備用模型 {GEMINI_FALLBACK}")
+                log.warning(f"[Gemini] {GEMINI_MODEL} 一直忙線，改用備用模型 {GEMINI_FALLBACK}")
                 return await _gemini_call(GEMINI_FALLBACK, contents, config)
             if not temporary or attempt == GEMINI_RETRIES:
                 raise
-            print(f"[Gemini] 暫時無法使用（{msg[:30]}…），{delay} 秒後重試（{attempt}/{GEMINI_RETRIES - 1}）")
+            log.warning(f"[Gemini] 暫時無法使用（{msg[:30]}…），{delay} 秒後重試（{attempt}/{GEMINI_RETRIES - 1}）")
             await asyncio.sleep(delay)
             delay *= 3
 

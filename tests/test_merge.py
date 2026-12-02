@@ -105,6 +105,9 @@ def test_handle_message():
         return
     import discord
     import bot
+    import monitor
+    # 統計寫到暫存資料夾，不要算進老師電腦真正的 daily_stats.json
+    monitor.stats = monitor.DailyStats(os.path.join(tempfile.mkdtemp(), "daily_stats.json"))
     import feedback
 
     ASK, BOT, STUDENT, OTHER = 100, 999, 3, 4

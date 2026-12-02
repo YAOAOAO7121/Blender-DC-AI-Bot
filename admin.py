@@ -16,12 +16,15 @@
 """
 import datetime
 import io
+import logging
 import os
 import re
 import shutil
 
 import discord
 from discord import app_commands
+
+log = logging.getLogger("bot.admin")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 PERSONA_DIR = os.path.join(BASE, "persona")
@@ -115,7 +118,7 @@ def write_persona(key, text, who):
     text = text.replace("\r\n", "\n").strip() + "\n"
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
-    print(f"[自訂] {who} 修改了 {VERSIONS[key][0]}")
+    log.info(f"[自訂] {who} 修改了 {VERSIONS[key][0]}")
 
 
 def backup_label(name):
@@ -251,7 +254,7 @@ def register(tree, *, reviewer_ids, try_answer, split_for_chat):
             return await inter.response.send_message("「原本」不能是空白，也不能有 => 或 →", ephemeral=True)
         pairs = [p for p in load_replacements() if p[0] != 原本] + [(原本, 改成)]
         save_replacements(pairs)
-        print(f"[自訂] {inter.user} 用詞：{原本} → {改成 or '（刪掉）'}")
+        log.info(f"[自訂] {inter.user} 用詞：{原本} → {改成 or '（刪掉）'}")
         await inter.response.send_message(
             f"✅ 之後回答裡的「{原本}」會" + (f"換成「{改成}」" if 改成 else "直接刪掉"), ephemeral=True)
 
@@ -302,9 +305,9 @@ async def sync_commands(tree, guilds):
         try:
             tree.copy_global_to(guild=g)
             await tree.sync(guild=g)
-            print(f"斜線指令已同步：{g.name}（老師可以用 /語氣、/用詞、/試答）")
+            log.info(f"斜線指令已同步：{g.name}（老師可以用 /語氣、/用詞、/試答）")
         except discord.Forbidden:
-            print(f"⚠️ {g.name}：機器人沒有建立斜線指令的權限。請用含 applications.commands 的邀請連結重新邀請機器人"
+            log.warning(f"⚠️ {g.name}：機器人沒有建立斜線指令的權限。請用含 applications.commands 的邀請連結重新邀請機器人"
                   "（重新執行 install.bat 會給你連結）")
         except Exception as e:
-            print(f"⚠️ {g.name}：斜線指令同步失敗 {e!r}")
+            log.warning(f"⚠️ {g.name}：斜線指令同步失敗 {e!r}")

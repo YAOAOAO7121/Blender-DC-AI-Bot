@@ -6,6 +6,7 @@ KB_VERSION 可設定課程預設版本；未設定時僅檢索通用概念。
 """
 import math
 import json
+import logging
 import time
 from pathlib import Path
 import os
@@ -13,6 +14,8 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+
+log = logging.getLogger("bot.kb")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KNOWLEDGE_DIR = os.getenv("KB_ROOT", os.path.join(BASE_DIR, "knowledge_local_ai"))
@@ -230,7 +233,7 @@ class KnowledgeBase:
                 cache[rel] = {"signature": signature, "chunks": records}
                 chunks.extend(Chunk(**record) for record in records)
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                print(f"[知識庫] 跳過無法驗證的文件 {rel}: {exc}")
+                log.warning(f"[知識庫] 跳過無法驗證的文件 {rel}: {exc}")
         self._index(chunks, cache, files)
 
     def _index(self, chunks, cache, files):
@@ -377,7 +380,7 @@ class LegacyKnowledgeBase(KnowledgeBase):
                 cache[rel] = {"signature": sig, "chunks": records}
                 chunks.extend(Chunk(**r) for r in records)
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                print(f"[舊筆記] 跳過 {rel}: {exc}")
+                log.warning(f"[舊筆記] 跳過 {rel}: {exc}")
         self._index(chunks, cache, files)
         self._next_scan = now + self.scan_interval
 

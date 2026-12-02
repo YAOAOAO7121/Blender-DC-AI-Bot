@@ -8,7 +8,10 @@
 import csv
 import datetime
 import json
+import logging
 import os
+
+log = logging.getLogger("bot.feedback")
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 FEEDBACK_LOG = os.path.join(BASE, "feedback_log.csv")
@@ -53,7 +56,7 @@ class JsonIndex:
                 json.dump(self.data, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.path)
         except OSError as e:
-            print(f"[紀錄] {os.path.basename(self.path)} 存檔失敗：{e}")
+            log.warning(f"[紀錄] {os.path.basename(self.path)} 存檔失敗：{e}")
 
 
 def log_feedback(user, action, emoji, is_asker, info, thread_id, msg_id):
@@ -67,4 +70,4 @@ def log_feedback(user, action, emoji, is_asker, info, thread_id, msg_id):
                         "是" if is_asker else "否", info.get("question", ""), info.get("category", ""),
                         info.get("source", ""), thread_id, msg_id])
     except PermissionError:
-        print("⚠️ feedback_log.csv 被其他程式開著（Excel？），這筆回饋沒記到")
+        log.warning("⚠️ feedback_log.csv 被其他程式開著（Excel？），這筆回饋沒記到")

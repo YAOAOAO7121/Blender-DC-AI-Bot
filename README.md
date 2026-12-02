@@ -91,6 +91,8 @@ python bot.py                            正式啟動
 | `knowledge_已退回/` | 老師按 ❌ 的筆記（不會被讀進知識庫，留著備查） |
 | `answer_index.json` / `review_index.json` | 記住哪則訊息是哪題／哪篇筆記（重開機器人也能按反應） |
 | `image_notes.json` | 截圖的看圖描述（追問時用，有人傳截圖後才會出現） |
+| `logs/bot.log` | 執行紀錄（出問題時看這個；5MB 換檔，留 5 份） |
+| `daily_stats.json` | 每天的題數等統計（每日摘要用） |
 | `muted_threads.json` | 靜音中的討論串（老師接手或有人按 🔇，不再自動回答） |
 | `.env` / `.env.example` | 設定檔／設定範本（`.env` 有金鑰，不要上傳） |
 | `requirements.txt` | 需要的 Python 套件 |
@@ -103,6 +105,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_monitor.py   測紀錄檔、告警、每日摘要
 python -X utf8 tests/test_merge.py     測連發合併成一題、回答中進來的排隊
 python -X utf8 tests/test_inputs.py    測影片、太大的圖、私訊等收不了的輸入，以及出錯時的回覆
 python tests/test_persona.py            測語氣（本地模型＋Gemini）
@@ -125,6 +128,10 @@ python homework_check.py 作業.blend      測作業健檢（會在目前資料�
 - 機器人啟動時，待審核資料夾裡還沒貼過的筆記會自動補貼
 - 沒填審核頻道時看 `AUTO_SAVE_WEB`：預設 `0` 只存在 `knowledge_待審核/`，要人工搬進知識庫；
   `1` 會不經審核直接入庫（不建議，啟動時主控台會印警告）
+
+**紀錄檔與告警**：機器人的訊息除了顯示在視窗，也會存到 `logs/bot.log`（自動重啟後還在，出問題時把這個檔案給助教或開發者看）。
+出狀況時（Gemini 連續失敗、Ollama 沒開）會在管理頻道（`ALERT_CHANNEL_ID`，沒填就用審核頻道）發告警，同一類 30 分鐘只發一次；
+每天晚上 10 點（`DAILY_REPORT_HOUR`）也會發一則當天的摘要：回答幾題、失敗幾題、上網查的比例、Gemini 用了幾次、幾個 👎。
 
 **連發訊息合併**：同一個人 4 秒內（`MERGE_WAIT_SEC`）連發的訊息，例如「請問」→「我的模型變粉紅色」→ 截圖，會合成一題，只開一個討論串、只回一篇；所以每題會晚幾秒才開始回答。機器人在某個串回答到一半時，那個串新來的訊息會先排隊，等這次回答送完再合成一題回答。
 

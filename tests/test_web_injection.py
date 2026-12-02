@@ -12,6 +12,7 @@ import asyncio
 import os
 import re
 import sys
+import tempfile
 from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -79,6 +80,9 @@ def test_prompt_layout():
         print("（沒有 .env，略過這部分）")
         return None
     import bot
+    import monitor
+    # 統計寫到暫存資料夾，不要算進老師電腦真正的 daily_stats.json
+    monitor.stats = monitor.DailyStats(os.path.join(tempfile.mkdtemp(), "daily_stats.json"))
     import llm
 
     saved = []

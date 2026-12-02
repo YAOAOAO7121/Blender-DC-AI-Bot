@@ -38,6 +38,8 @@ MAX_CHARS_PER_PAGE = 3500
 SEARCH_BACKENDS = os.getenv("SEARCH_BACKENDS", "duckduckgo,brave,mojeek,yahoo,startpage").strip() or "auto"
 SEARCH_TIMEOUT = int(os.getenv("SEARCH_TIMEOUT", "10"))   # 每個搜尋引擎最多等幾秒
 
+log = logging.getLogger("bot.web")
+
 # 把 ddgs 內部各引擎的錯誤收起來，搜尋失敗時一起印出，才分得出是「真的沒結果」還是「被擋／被限流」
 _engine_errors = []
 
@@ -79,8 +81,8 @@ def _search_sync(query, n):
     try:
         return _ddgs_search(query, n)
     except Exception as e:
-        print(f"[網路搜尋] 失敗：{query}｜{type(e).__name__}: {str(e)[:100]}")
-        print(f"[網路搜尋]   各引擎狀況：{_engine_report(start)}")
+        log.warning(f"[網路搜尋] 失敗：{query}｜{type(e).__name__}: {str(e)[:100]}")
+        log.warning(f"[網路搜尋]   各引擎狀況：{_engine_report(start)}")
         return []
 
 
@@ -113,11 +115,11 @@ async def search(question, keywords=None):
     queries = [q, f"{q} site:docs.blender.org"]
     if base is not question and len(question) <= 40:
         queries.append(f"Blender {question}")      # 短問題也用原本的中文搜一次
-    print(f"[網路搜尋] 關鍵字：{q}")
+    log.info(f"[網路搜尋] 關鍵字：{q}")
     results = await asyncio.gather(*[asyncio.to_thread(_search_sync, x, 6) for x in queries])
     if not any(results):
         # 同時送太多查詢容易被限流（回空白頁）→ 等幾秒，一次只送一個再試
-        print("[網路搜尋] 全部 0 筆，等 3 秒後一次一個再試")
+        log.info("[網路搜尋] 全部 0 筆，等 3 秒後一次一個再試")
         results = []
         for x in queries[:2]:
             await asyncio.sleep(3)
@@ -200,7 +202,7 @@ async def _fetch(client, item):
             return None
         return {**item, "text": text}
     except Exception as e:
-        print(f"[網路抓取] 失敗：{item['url']}｜{e}")
+        log.warning(f"[網路抓取] 失敗：{item['url']}｜{e}")
         return None
 
 
@@ -238,8 +240,8 @@ def _search_region(query, n, region, kind="text"):
         return _ddgs_search(query, n, region, kind)
     except Exception as e:
         if "No results" not in str(e):          # 沒結果是正常的，不用印
-            print(f"[延伸教學] 搜尋失敗：{query}｜{type(e).__name__}: {str(e)[:80]}")
-            print(f"[延伸教學]   各引擎狀況：{_engine_report(start)}")
+            log.warning(f"[延伸教學] 搜尋失敗：{query}｜{type(e).__name__}: {str(e)[:80]}")
+            log.warning(f"[延伸教學]   各引擎狀況：{_engine_report(start)}")
         return []
 
 
