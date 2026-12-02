@@ -105,6 +105,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_blend_question.py  測附 .blend 時的文字問題、閒聊過濾
 python -X utf8 tests/test_deadline.py  測每題的時間上限（假裝 Ollama 沒開、Gemini 卡住）
 python -X utf8 tests/test_monitor.py   測紀錄檔、告警、每日摘要
 python -X utf8 tests/test_merge.py     測連發合併成一題、回答中進來的排隊
@@ -153,6 +154,7 @@ python homework_check.py 作業.blend      測作業健檢（會在目前資料�
 檢查項目：貼圖沒打包（會變粉紅）、法線反了、負縮放、縮放沒套用、重疊的點、布林刀具沒隱藏、
 細分太高、非流形邊、散點、零面積面、沒材質、沒攝影機/燈光、面數太多。
 - 用 `--disable-autoexec` 開檔，學生檔案裡的腳本不會被執行；檔案在暫存資料夾檢查完就刪
+- 訊息裡也寫了問題（例如「渲染全黑怎麼辦，檔案附在下面」）→ 先送健檢報告，再接著回答那個問題；只寫「作業附檔、請幫我檢查」就只送報告
 - 一次只檢查一個檔案，其他人排隊
 - Discord 免費伺服器上傳上限 10MB，大檔案學生可能傳不上來
 

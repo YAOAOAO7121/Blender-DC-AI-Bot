@@ -753,16 +753,18 @@ async def on_raw_reaction_remove(payload):
 
 # ───────────── 作業健檢 ─────────────
 
-async def run_homework_check(message, thread, att):
+async def run_homework_check(message, thread, att, followup=False):
+    """檢查一個 .blend 並送出報告。回傳健檢摘要（沒檢查成功回傳 None）
+    followup=True：後面還會接著回答訊息裡的問題，就不送「有看不懂的直接問我」"""
     if not BLEND_CHECK:
-        return
+        return None
     if att.size > homework_check_module.MAX_MB * 1024 * 1024:
         await thread.send(f"這個檔案超過 {homework_check_module.MAX_MB}MB 太大了QQ 我先不檢查")
-        return
+        return None
     if not homework_check_module.find_blender():
         await thread.send("作業健檢暫時不能用（這台電腦找不到 Blender），先找助教或小樽看唷")
         log.warning("⚠️ 找不到 Blender：請在 .env 設定 BLENDER_PATH")
-        return
+        return None
     waiting = homework_check_module.queue_size()
     await thread.send(f"🩺 收到 `{att.filename}`！檢查中，大概半分鐘～"
                       + (f"（前面還有 {waiting} 個檔案在排隊）" if waiting else ""))
@@ -770,6 +772,7 @@ async def run_homework_check(message, thread, att):
     save_image_note(message.id, (message.content.strip() + "\n" if message.content.strip() else "")
                     + f"（學生上傳了作業檔 {att.filename}，請機器人做作業健檢）")
     tmp = None
+    summary = None
     try:
         async with thread.typing():
             report, preview, tmp = await homework_check_module.run_check(await att.read(), att.filename)
@@ -777,7 +780,8 @@ async def run_homework_check(message, thread, att):
         msg = await send_long(thread, text)
         if preview:
             await thread.send(file=discord.File(preview, filename="健檢預覽.png"))
-        await thread.send("-# 有看不懂的地方 直接在這個討論串問我唷")
+        if not followup:
+            await thread.send("-# 有看不懂的地方 直接在這個討論串問我唷")
         log.info(f"[作業健檢] {message.author} {att.filename} → {summary}")
         monitor.stats.incr("homework")
         await add_feedback_buttons(msg, message, f"［作業健檢］{att.filename}", "作業健檢", summary, thread)
@@ -791,6 +795,7 @@ async def run_homework_check(message, thread, att):
     finally:
         if tmp:
             homework_check_module.cleanup(tmp)
+    return summary
 
 
 # ───────────── 截圖 ─────────────
@@ -1165,6 +1170,18 @@ TIMEOUT_MSG = ("⏳ 這題我要查久一點QQ 先幫你標給小樽／助教 �
                else "⏳ 這題需要比較久的時間，已轉給老師／助教，請稍候。")
 
 
+def with_blend_report(messages, content, reports):
+    """把作業健檢的摘要接在學生最新那則訊息後面，讓 AI 回答問題時參考"""
+    note = "【剛剛自動檢查學生附的 .blend（作業健檢摘要，供回答時參考）】\n" + "\n".join(reports)
+    messages = [dict(m) for m in messages]
+    last = messages[-1] if messages else None
+    if last and last["role"] == "user":   # 最後一則就是這次的問題（可能已換成健檢存的描述）
+        last["content"] += "\n\n" + note
+    else:
+        messages.append({"role": "user", "content": f"{content}\n\n{note}".strip()})
+    return messages
+
+
 async def send_progress_later(thread):
     """超過 PROGRESS_AFTER_SEC 秒還沒答完 → 送一則進度訊息（只送一次；答完就被取消）"""
     if not (0 < PROGRESS_AFTER_SEC < ANSWER_DEADLINE_SEC):
@@ -1194,11 +1211,11 @@ async def report_timeout(message, thread, shots):
         log.warning("⚠️ questions_log.csv 被其他程式開著（Excel？），這筆沒記到")
 
 
-async def compose_answer(message, thread, messages, shots, ctx):
+async def compose_answer(message, thread, messages, shots, ctx, search_hint=None):
     """看截圖 → 查資料 → 產生回答。回傳 (answer, extra, log_src, category, vision, used_web)；
     已經跟學生說明過（截圖看不懂、ERROR_MSG）回傳 None；時間用完回傳 TIMED_OUT"""
     vision = None
-    search_text = None
+    search_text = search_hint
     if shots:
         try:
             async with thread.typing():
@@ -1297,19 +1314,30 @@ async def answer_message(message, in_ask, state):
             await message.add_reaction("❤️")
         return
 
-    # 作業健檢：有 .blend 附檔就只做檢查
+    # 作業健檢：有 .blend 附檔先做檢查；訊息裡還有真正的問題（不只是「作業附檔、請幫我檢查」）就接著回答
+    search_hint = None
     if blends:
+        question = conversation.blend_question(message.content, [a.filename for a in blends])
         thread = await message.create_thread(name=f"作業健檢：{blends[0].filename}"[:50]) if in_ask \
             else message.channel
         state["reply_to"] = thread
         if notice:
             await thread.send(notice)
+            notice = ""
+        reports = []
         for att in blends[:2]:
-            await run_homework_check(message, thread, att)
-        return
+            summary = await run_homework_check(message, thread, att, followup=bool(question))
+            reports.append(f"{att.filename}：{summary or '（這個檔案沒有檢查成功）'}")
+        if not question:
+            return
+        log.info(f"[作業健檢] 訊息裡還有問題，接著回答：{question[:40]}")
+        messages = ([{"role": "user", "content": message.content}] if in_ask
+                    else await build_history(thread, message, bot.user))
+        messages = with_blend_report(messages, message.content, reports)
+        search_hint = question   # 查知識庫只用學生的問題，不要被健檢報告的字干擾
 
     # 情況一：在提問頻道發新問題 → 開討論串
-    if in_ask:
+    elif in_ask:
         thread = await message.create_thread(name=" ".join(message.content.split())[:50] or "截圖提問")
         messages = [{"role": "user", "content": message.content}]
         if len(getattr(message, "batch_ids", ())) > 1:
@@ -1331,7 +1359,7 @@ async def answer_message(message, in_ask, state):
     progress = asyncio.create_task(send_progress_later(thread))
     try:
         async with asyncio.timeout(ANSWER_DEADLINE_SEC):
-            result = await compose_answer(message, thread, messages, shots, ctx)
+            result = await compose_answer(message, thread, messages, shots, ctx, search_hint)
     except TimeoutError:
         result = TIMED_OUT
     finally:

@@ -8,6 +8,7 @@ import asyncio
 import os
 import re
 import time
+import unicodedata
 
 # 機器人自己的狀態訊息（不是回答），不放進對話紀錄
 BOT_STATUS_PREFIXES = ("🔎", "🩺 收到", "收到QQ", "⏳")   # ⏳ = 還在找／查久一點（P1-2）
@@ -238,3 +239,45 @@ class TurnQueue:
     def release(self, key):
         self.busy.discard(key)
         self.waiting.pop(key, None)
+
+
+# ───────────── 閒聊過濾、附檔說明（P0-3 第 3 點、P1-5）─────────────
+
+_CUSTOM_EMOJI = re.compile(r"<a?:\w+:\d+>")   # Discord 自訂表情 <:name:123>
+_CHITCHAT = re.compile(
+    r"(?:好(?:的|喔|哦|唷|der)?|ok(?:ay)?|謝謝?|謝啦|謝囉|感謝|感恩|多謝|thx|thanks?(?:you)?|ty|"
+    r"懂了?|了解|收到|知道了|原來如此|沒問題|讚|成功了?|可以了|哈+|xd+|lol)+"
+    r"(?:你|您|老師|小樽|助教|大家|啦|了|囉|喔|哦|唷|呀|啊|耶|欸|der|ㄛ|ㄚ)*")
+
+
+def _letters(text):
+    """拿掉自訂表情、emoji、標點、符號、空白，轉小寫，只留文字（中文字、英文、數字）"""
+    text = _CUSTOM_EMOJI.sub("", text or "")
+    keep = [c for c in text if unicodedata.category(c)[0] in "LN"]
+    return "".join(keep).lower()
+
+
+def is_chitchat(text):
+    """純 emoji／標點，或去掉標點後是「謝謝」「OK」「懂了」「好喔」這類短句（不用生成回答）"""
+    t = _letters(text)
+    if not t:
+        return True
+    return len(t) <= 12 and _CHITCHAT.fullmatch(t) is not None
+
+
+# 附 .blend 時常見、但不是問題的說明文字（「作業附在下面，請幫我檢查」）
+_BLEND_FILLER = re.compile(
+    r"有沒有問題|有問題嗎|對不對|可以嗎|麻煩|請|幫我|幫忙|能不能|可以|老師|小樽|助教|檢查|看一下|看看|一下|"
+    r"作業|檔案|附檔|附件|附在|下面|上面|這是|這個|我的|blend|謝謝|感謝|嗎|的|了|喔|囉|唷|呢|\d+")
+
+
+def blend_question(text, filenames=()):
+    """附 .blend 的訊息裡有沒有真正的問題：有就回傳原本的文字，只是附檔說明就回傳 None
+    例：「我這裡渲染全黑怎麼辦，檔案附在下面」→ 有問題；「第3週作業 請幫我檢查」→ 沒有"""
+    text = (text or "").strip()
+    for name in filenames:
+        text = text.replace(name, " ")
+    if is_chitchat(text):
+        return None
+    rest = _BLEND_FILLER.sub("", _letters(text))
+    return text if len(rest) >= 4 else None
