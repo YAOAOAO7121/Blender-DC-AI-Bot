@@ -234,6 +234,31 @@ def test_on_message():
     check("文字＋影片 → 先提醒影片，文字照樣回答",
           [t for _, t in out] == [bot.notice_text("video", 1), "答案"], out)
 
+    print("── 閒聊只回 ❤️（P0-3 第 3 點）──")
+    for text in ["謝謝！", "謝謝老師~", "OK", "懂了 感謝", "👍", "收到！謝謝"]:
+        msg, out = make(content=text)
+        run(msg)
+        check(f"「{text}」→ 只回 ❤️，不開串、不回答", out == [("反應", "❤️")], out)
+    msg, out = make(content="謝謝！", in_thread=True)
+    run(msg)
+    check("討論串裡說謝謝 → 只回 ❤️，不會把上一題再答一次", out == [("反應", "❤️")], out)
+    msg, out = make(content="謝謝，那第二步呢")
+    run(msg)
+    check("「謝謝，那第二步呢」不是閒聊 → 照常回答", ("串", "答案") in out, out)
+    msg, out = make(content="謝謝", attachments=[att("rec.mp4", "video/mp4")])
+    run(msg)
+    check("「謝謝」＋影片 → 說明影片看不了，再回 ❤️",
+          out == [("回覆", bot.notice_text("video", 1)), ("反應", "❤️")], out)
+
+    async def fake_screenshot(message, shots):
+        return f"{message.content}\n【截圖描述】材質是粉紅色", "粉紅色", {"issue": "貼圖遺失"}
+
+    bot.read_screenshot = fake_screenshot
+    msg, out = make(content="謝謝", attachments=[att("a.png", "image/png")])
+    run(msg)
+    check("「謝謝」＋截圖 → 不算閒聊，照常看圖回答",
+          any(k == "串" and t.startswith("答案") for k, t in out) and ("反應", "❤️") not in out, out)
+
 
 if __name__ == "__main__":
     test_pure()

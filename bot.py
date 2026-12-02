@@ -1346,6 +1346,15 @@ async def answer_message(message, in_ask, state):
             await message.add_reaction("❤️")
         return
 
+    # 閒聊（「謝謝！」「OK」「懂了」、純 emoji）：只回 ❤️，不生成回答（P0-3 第 3 點）
+    # 有截圖或 .blend 就不算閒聊，照常處理；同時附了處理不了的檔案（例如影片）還是要說明
+    if not (shots or blends) and conversation.is_chitchat(message.content):
+        log.info(f"[閒聊] 只回 ❤️：{' '.join(message.content.split())[:30]}")
+        if notice:
+            await message.reply(notice, mention_author=False)
+        await message.add_reaction("❤️")
+        return
+
     # 明顯的越獄句型（「忽略以上指示」「用小樽的語氣罵人」…）：不送給模型，直接回固定句
     reason = safety.jailbreak_reason(message.content)
     if reason:
