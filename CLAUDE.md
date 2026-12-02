@@ -22,6 +22,7 @@
 python -X utf8 knowledge.py Blender 5.0 合成器怎麼啟用        # 看這題在 knowledge_local_ai 查到哪些段落、覆蓋率、分類（只查已核對層，不含舊筆記後備）
 python -X utf8 tests/test_history.py                         # 討論串對話整理（不用 .env、不花額度）
 python -X utf8 tests/test_mute.py                            # 老師接手與 🔇 靜音（入口判斷那段要 .env，不連 Discord）
+python -X utf8 tests/test_context.py                         # 本地模型 context：估算、裁舊對話／第 2 段資料；Ollama 有開會實測 prompt token 數
 python -X utf8 tests/test_safety.py                          # 越獄句擋下、正常問題不誤擋、不當回答換掉
 python -X utf8 tests/test_blend_question.py                  # 附 .blend 時的文字問題、閒聊過濾 is_chitchat
 python -X utf8 tests/test_deadline.py                        # 每題總期限：Ollama 連不上＋Gemini 卡住 → 期限內回「查久一點」
@@ -67,7 +68,7 @@ python homework_check.py 作業.blend                           # 會在目前�
 
 ### 其他模組
 
-- **`llm.py`**：用 `httpx` 直接呼叫 Ollama，用 `google-genai` 呼叫 Gemini。模型名稱符合 `THINKING_MODEL`（qwen3、deepseek-r1、magistral）會關掉思考模式並剝掉漏出來的推理；本地輸出用 OpenCC `s2twp` 轉繁體。Gemini 503/429 會重試，可退到 `GEMINI_FALLBACK_MODEL`；每次呼叫最多等 `GEMINI_TIMEOUT` 秒，逾時直接丟出例外，讓呼叫端改用本地模型（卡住不算失敗，不設上限備援永遠輪不到）。
+- **`llm.py`**：`_ollama` 送出前用 `estimate_tokens` 粗估，超過 `LOCAL_CTX - 輸出 - 100` 就先裁最舊的對話（`fit_history`），呼叫端 `local_kb_messages` 必要時再拿掉第 2 段資料；每次記 Ollama 回報的 `prompt_eval_count`（`llm.last_usage`）。用 `httpx` 直接呼叫 Ollama，用 `google-genai` 呼叫 Gemini。模型名稱符合 `THINKING_MODEL`（qwen3、deepseek-r1、magistral）會關掉思考模式並剝掉漏出來的推理；本地輸出用 OpenCC `s2twp` 轉繁體。Gemini 503/429 會重試，可退到 `GEMINI_FALLBACK_MODEL`；每次呼叫最多等 `GEMINI_TIMEOUT` 秒，逾時直接丟出例外，讓呼叫端改用本地模型（卡住不算失敗，不設上限備援永遠輪不到）。
 - **語氣**：`persona/小樽_完整.md` 給 Gemini、`persona/小樽_精簡.md` 給本地小模型，第一行 `# 說明` 不送出，每題重讀。機器人只模仿語氣、**不自稱小樽或老師**；請學生問老師時說「問小樽」。本地模型額外的格式規則在 `bot.py` 的 `LOCAL_RULES`、`LOCAL_TONE`、`LOCAL_PARTIAL`。
 - **`admin.py`**：老師用的斜線指令 `/語氣`（查看／修改／上傳／還原）、`/用詞`、`/試答`。權限是 `REVIEWER_IDS` 或「管理伺服器」，回覆都是 ephemeral，指令同步到每個伺服器。改語氣前自動備份到 `persona/歷史/`；`persona/歷史/` 和 `persona/用詞替換.txt` 是每台電腦自己的設定（gitignored），用詞替換檔不存在時會自動建立預設規則。`try_answer()` 走同樣的查詢與回答流程，但不上網、不存檔、不記錄。
 - **作業健檢**：`homework_check.py` 用 `blender -b --factory-startup --disable-autoexec 檔案.blend --python blend_check/check_blend.py -- out.json out.png` 在暫存資料夾檢查，一次一個（`Semaphore(1)`）。`check_blend.py` 跑在 **Blender 內建的 Python** 裡（`bpy`、`bmesh`），不能 import 專案模組，而且必須只讀不寫。

@@ -105,6 +105,7 @@ python bot.py                            正式啟動
 
 ## 測試（在這個資料夾執行）
 ```
+python -X utf8 tests/test_context.py   測本地模型的長度控制（Ollama 有開會實測 token 數）
 python -X utf8 tests/test_safety.py    測越獄句擋下、正常問題不誤擋
 python -X utf8 tests/test_blend_question.py  測附 .blend 時的文字問題、閒聊過濾
 python -X utf8 tests/test_deadline.py  測每題的時間上限（假裝 Ollama 沒開、Gemini 卡住）

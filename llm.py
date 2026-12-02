@@ -82,15 +82,64 @@ def stage_timeout(cap):
     return min(cap, left - DEADLINE_MARGIN)
 
 
+# ───────────── 本地模型的 context 長度（P1-6）─────────────
+# LOCAL_CTX（預設 4096）要裝下：語氣檔＋規則＋最多 2 段課程資料＋最近 6 則對話＋輸出。
+# 超過時 Ollama 會默默從最前面截掉（連 system prompt 都可能被截），所以送出前先估算、超過就裁：
+#   最舊的對話 → （呼叫端）第 2 段課程資料；system prompt 和這次的問題絕不裁
+LOCAL_NUM_PREDICT = 700   # 本地模型回答最多輸出幾個 token
+PROMPT_MARGIN = 100       # 估算有誤差，留一點餘裕
+_WIDE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]")   # 中日文字、全形標點
+last_usage = {}           # 最近一次本地模型呼叫的 token 數（給測試和除錯看）
+
+
+def estimate_tokens(text):
+    """粗估 token 數（偏保守）：中文字和全形標點一個字算 1 token，其他字元 3 個算 1 token"""
+    text = text or ""
+    wide = len(_WIDE.findall(text))
+    return wide + (len(text) - wide) // 3 + 1
+
+
+def estimate_prompt(system_prompt, messages):
+    return estimate_tokens(system_prompt) + sum(estimate_tokens(m["content"]) + 4 for m in messages) + 4
+
+
+def prompt_budget(num_predict, ctx=None):
+    """prompt 最多能用幾個 token：num_ctx 扣掉輸出和餘裕"""
+    return (ctx or LOCAL_CTX) - num_predict - PROMPT_MARGIN
+
+
+def fits_local(system_prompt, messages, num_predict=LOCAL_NUM_PREDICT):
+    return estimate_prompt(system_prompt, messages) <= prompt_budget(num_predict)
+
+
+def fit_history(system_prompt, messages, num_predict):
+    """估算超過 prompt_budget 時，從最舊的對話開始裁；最後一則（這次的問題）絕不裁"""
+    msgs = list(messages)
+    budget = prompt_budget(num_predict)
+    while len(msgs) > 1 and estimate_prompt(system_prompt, msgs) > budget:
+        msgs.pop(0)
+    while len(msgs) > 1 and msgs[0]["role"] != "user":   # 裁完的開頭是機器人的回答 → 也拿掉，從學生的話開始
+        msgs.pop(0)
+    return msgs
+
+
 def to_traditional(text):
     return _s2tw(text) if _s2tw else text
 
 
 async def _ollama(system_prompt, messages, temperature, num_predict, timeout):
     timeout = stage_timeout(timeout)
+    recent = messages[-6:]
+    msgs = fit_history(system_prompt, recent, num_predict)
+    estimate = estimate_prompt(system_prompt, msgs)
+    if len(msgs) < len(recent):
+        log.info(f"[本地模型] prompt 太長，裁掉最舊的 {len(recent) - len(msgs)} 則對話（估計 {estimate} tokens）")
+    if estimate > prompt_budget(num_predict):
+        log.warning(f"[本地模型] 只留這次的問題還是太長（估計 {estimate} tokens，上限 {prompt_budget(num_predict)}），"
+                    "Ollama 可能會截掉前面的內容")
     payload = {
         "model": LOCAL_MODEL,
-        "messages": [{"role": "system", "content": system_prompt}] + messages[-6:],
+        "messages": [{"role": "system", "content": system_prompt}] + msgs,
         "stream": False,
         "options": {"num_ctx": LOCAL_CTX, "temperature": temperature, "num_predict": num_predict},
     }
@@ -107,8 +156,17 @@ async def _ollama(system_prompt, messages, temperature, num_predict, timeout):
             monitor.alerts.ollama_down(f"{OLLAMA_URL} {e!r}")
             raise
         r.raise_for_status()
-        text = r.json()["message"]["content"]
-        return strip_thinking(text)
+        data = r.json()
+        used = data.get("prompt_eval_count")
+        last_usage.clear()
+        last_usage.update(prompt=used, estimate=estimate, output=data.get("eval_count"), num_ctx=LOCAL_CTX)
+        if used:   # Ollama 回報的實際 prompt token 數（命中快取時可能只算新的部分）
+            log.info(f"[本地模型] prompt {used} tokens（num_ctx {LOCAL_CTX} 的 {used / LOCAL_CTX:.0%}，估計 {estimate}），"
+                     f"輸出 {data.get('eval_count')} tokens")
+            if used > LOCAL_CTX - num_predict:
+                log.warning(f"[本地模型] prompt {used} tokens 超過 num_ctx - 輸出上限（{LOCAL_CTX - num_predict}），"
+                            "回答可能被截斷；考慮調高 LOCAL_CTX 或縮短語氣檔")
+        return strip_thinking(data["message"]["content"])
 
 
 def strip_thinking(text):
@@ -132,7 +190,7 @@ def looks_like_thinking(text):
 async def local_chat(system_prompt, messages, timeout=180):
     """呼叫筆電上的 Ollama。失敗會丟出例外，由呼叫端決定要不要改用 Gemini
     溫度調低（0.1）讓小模型少自由發揮、多照資料講"""
-    text = await _ollama(system_prompt, messages, 0.1, 700, timeout)
+    text = await _ollama(system_prompt, messages, 0.1, LOCAL_NUM_PREDICT, timeout)
     if not text:
         raise RuntimeError("本地模型沒有回傳內容")
     if looks_like_thinking(text):

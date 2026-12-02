@@ -328,6 +328,21 @@ def local_rules():
     return LOCAL_RULES + (LOCAL_TONE if PERSONA else LOCAL_PARTIAL)
 
 
+def local_kb_messages(messages, hits, question, system):
+    """給本地模型的對話：課程資料、問題和規則放在最後一則。
+    prompt 太長時先裁最舊的對話（llm._ollama 會做）；連對話都裁光、只剩這次的問題還是太長，才拿掉第 2 段資料（P1-6）"""
+    def build(use):
+        return messages[:-1] + [{
+            "role": "user",
+            "content": f"【課程資料】\n{format_context(use)}\n\n【學生的問題】\n{question}\n\n{local_rules()}",
+        }]
+    local_msgs = build(hits)
+    if len(hits) > 1 and not llm.fits_local(system, local_msgs[-1:]):
+        log.info(f"[本地模型] 課程資料太長，只用第 1 段（估計 {llm.estimate_prompt(system, local_msgs[-1:])} tokens）")
+        local_msgs = build(hits[:1])
+    return local_msgs
+
+
 async def answer_from_kb(messages, hits, query):
     """知識庫有資料：先用本地模型，不行再用 Gemini
     回傳 (None, None) 代表本地模型判斷資料不足 → 呼叫端改上網查"""
@@ -337,11 +352,9 @@ async def answer_from_kb(messages, hits, query):
             if LOCAL_JUDGE and not await llm.local_judge(query, local_context):
                 return None, None
             question = messages[-1]["content"]
-            local_msgs = messages[:-1] + [{
-                "role": "user",
-                "content": f"【課程資料】\n{local_context}\n\n【學生的問題】\n{question}\n\n{local_rules()}",
-            }]
-            return await local_answer(system_prompt(local=True), local_msgs), f"本地模型 {llm.LOCAL_MODEL}"
+            system = system_prompt(local=True)
+            local_msgs = local_kb_messages(messages, hits, question, system)
+            return await local_answer(system, local_msgs), f"本地模型 {llm.LOCAL_MODEL}"
         except Exception as e:
             log.warning(f"[本地模型] 失敗，改用 Gemini：{e!r}")
     return (await llm.gemini_chat(system_prompt() + KB_FOUND.format(context=context), messages),
